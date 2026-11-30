@@ -518,6 +518,7 @@ $RECYCLE.BIN/
 
 # Word generation temporary folder and lock files
 Docs/Word/
+Docs/carta de auspicio/
 Documentos/Word/
 Word/
 *.docx
