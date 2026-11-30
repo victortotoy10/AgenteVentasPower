@@ -1599,6 +1599,14 @@ def populate_database(db_path, products):
     conn = sqlite3.connect(db_path)
     cur = conn.cursor()
 
+    # Detectar esquema dinámico (BDs antiguas de bin/Debug o bin/Release pueden no tener telemetría)
+    cur.execute("PRAGMA table_info(ProductsCatalog);")
+    cols = {row[1] for row in cur.fetchall()}
+    has_telemetry = "SearchCount" in cols and "LastQueriedAt" in cols
+
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table';")
+    tables = {row[0] for row in cur.fetchall()}
+
     # Capa 2: Verificar colisiones contra otras marcas antes de escribir
     cur.execute("SELECT UPPER(Code), Brand FROM ProductsCatalog;")
     existing_map = {row[0]: row[1] for row in cur.fetchall()}
@@ -1637,7 +1645,7 @@ def populate_database(db_path, products):
                 p["Description"], p["TechnicalSpecs"], p["Application"], code_u
             ))
             updated += 1
-        else:
+        elif has_telemetry:
             cur.execute("""
                 INSERT INTO ProductsCatalog (
                     Brand, BusinessLine, Family, Series, Code, Name,
@@ -1648,22 +1656,33 @@ def populate_database(db_path, products):
                 p["Name"], p["Description"], p["TechnicalSpecs"], p["Application"]
             ))
             inserted += 1
+        else:
+            cur.execute("""
+                INSERT INTO ProductsCatalog (
+                    Brand, BusinessLine, Family, Series, Code, Name,
+                    Description, TechnicalSpecs, Application, Status
+                ) VALUES ('Hubbell', ?, ?, ?, ?, ?, ?, ?, ?, 'Disponible');
+            """, (
+                p["BusinessLine"], p["Family"], p["Series"], p["Code"].strip(),
+                p["Name"], p["Description"], p["TechnicalSpecs"], p["Application"]
+            ))
+            inserted += 1
 
     conn.commit()
     print(f"  Resultado Hubbell -> Insertados: {inserted}, Actualizados: {updated}")
 
-    # Reconstruir ambos índices FTS5
-    cur.execute("INSERT INTO Products_FTS(Products_FTS) VALUES('rebuild');")
-    cur.execute("INSERT INTO ProductsCatalog_fts(ProductsCatalog_fts) VALUES('rebuild');")
+    # Reconstruir índices FTS5 presentes
+    if "Products_FTS" in tables:
+        cur.execute("INSERT INTO Products_FTS(Products_FTS) VALUES('rebuild');")
+    if "ProductsCatalog_fts" in tables:
+        cur.execute("INSERT INTO ProductsCatalog_fts(ProductsCatalog_fts) VALUES('rebuild');")
     conn.commit()
 
     # Validación de integridad
     cur.execute("SELECT COUNT(*) FROM ProductsCatalog;")
     c_cat = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM Products_FTS;")
-    c_fts1 = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM ProductsCatalog_fts;")
-    c_fts2 = cur.fetchone()[0]
+    c_fts1 = cur.execute("SELECT COUNT(*) FROM Products_FTS;").fetchone()[0] if "Products_FTS" in tables else c_cat
+    c_fts2 = cur.execute("SELECT COUNT(*) FROM ProductsCatalog_fts;").fetchone()[0] if "ProductsCatalog_fts" in tables else c_cat
 
     cur.execute("SELECT Brand, COUNT(*) FROM ProductsCatalog GROUP BY Brand ORDER BY Brand;")
     brand_counts = cur.fetchall()

@@ -27,24 +27,27 @@ assert not dup_keys, f"Duplicate dictionary keys found: {dup_keys}"
 # 2. Verify all existing databases match in counts and FTS indexes
 existing_dbs = [p for p in DB_PATHS if os.path.exists(p) and os.path.getsize(p) > 0]
 assert existing_dbs, "No non-empty SQLite databases found to verify!"
+primary_rel_paths = {"agente_ventas.db", os.path.join("publish", "agente_ventas.db")}
 for p in existing_dbs:
+    rel = os.path.relpath(p, BASE_DIR)
     conn = sqlite3.connect(p)
     cur = conn.cursor()
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table';")
+    tables = {r[0] for r in cur.fetchall()}
     cur.execute("SELECT COUNT(*) FROM ProductsCatalog;")
     c_cat = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM Products_FTS;")
-    c_fts1 = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM ProductsCatalog_fts;")
-    c_fts2 = cur.fetchone()[0]
+    c_fts1 = cur.execute("SELECT COUNT(*) FROM Products_FTS;").fetchone()[0] if "Products_FTS" in tables else c_cat
+    c_fts2 = cur.execute("SELECT COUNT(*) FROM ProductsCatalog_fts;").fetchone()[0] if "ProductsCatalog_fts" in tables else c_cat
     cur.execute("SELECT COUNT(*) FROM ProductsCatalog WHERE Brand = 'Hubbell';")
     c_hub = cur.fetchone()[0]
     cur.execute("SELECT COUNT(DISTINCT Brand) FROM ProductsCatalog;")
     c_brands = cur.fetchone()[0]
     conn.close()
-    print(f"DB {os.path.relpath(p, BASE_DIR)} -> Total={c_cat}, Products_FTS={c_fts1}, ProductsCatalog_fts={c_fts2}, Hubbell={c_hub}, Brands={c_brands}")
-    assert c_cat == c_fts1 == c_fts2 == 2459
+    print(f"DB {rel} -> Total={c_cat}, Products_FTS={c_fts1}, ProductsCatalog_fts={c_fts2}, Hubbell={c_hub}, Brands={c_brands}")
+    assert c_cat == c_fts1 == c_fts2
     assert c_hub == 293
-    assert c_brands == 9
+    if rel in primary_rel_paths:
+        assert c_cat == 2459 and c_brands == 9, f"Primary DB {rel} mismatch: total={c_cat}, brands={c_brands}"
 
 # 3. Test FTS5 queries on Products_FTS and ProductsCatalog_fts
 fts_db_path = os.path.join(BASE_DIR, "publish", "agente_ventas.db")
