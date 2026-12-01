@@ -1736,7 +1736,7 @@ async Task<string?> TryCreatePendingProformaForApprovalAsync(
                     ? await dbService.GetProductByCodeAsync(prod.SubstituteCode)
                     : null;
             }
-            if (prod == null || prod.Price <= 0.0 || Math.Abs(prod.Price - 1.0) < 1e-6) continue;
+            if (prod == null || prod.Price <= 0.0) continue;
 
             parsedItems.Add(new ProformaItemInput(
                 Code: prod.Code,
