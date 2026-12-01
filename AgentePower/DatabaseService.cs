@@ -88,8 +88,10 @@ public class DatabaseService
             CREATE TABLE IF NOT EXISTS ChatHistory (
                 Id INTEGER PRIMARY KEY AUTOINCREMENT,
                 CustomerNumber TEXT NOT NULL,
-                Role TEXT NOT NULL, -- 'user' o 'model'
+                Role TEXT NOT NULL, -- 'user', 'model' o 'agent'
                 Message TEXT NOT NULL,
+                MediaUrl TEXT,
+                MediaType TEXT,
                 CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS idx_chat_customer ON ChatHistory (CustomerNumber, CreatedAt DESC);
@@ -213,6 +215,7 @@ public class DatabaseService
                 InternalNotes TEXT,
                 HandoffReason TEXT,
                 LastNotifiedAt DATETIME,
+                InactivityNudgeSent INTEGER DEFAULT 0,
                 UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -230,7 +233,10 @@ public class DatabaseService
             "ALTER TABLE ProductsCatalog ADD COLUMN Stock INTEGER DEFAULT 0;",
             "ALTER TABLE ProductsCatalog ADD COLUMN Unit TEXT DEFAULT 'Unid.';",
             "ALTER TABLE ConversationSettings ADD COLUMN HandoffReason TEXT;",
-            "ALTER TABLE ConversationSettings ADD COLUMN LastNotifiedAt DATETIME;"
+            "ALTER TABLE ConversationSettings ADD COLUMN LastNotifiedAt DATETIME;",
+            "ALTER TABLE ConversationSettings ADD COLUMN InactivityNudgeSent INTEGER DEFAULT 0;",
+            "ALTER TABLE ChatHistory ADD COLUMN MediaUrl TEXT;",
+            "ALTER TABLE ChatHistory ADD COLUMN MediaType TEXT;"
         })
         {
             try
@@ -1389,8 +1395,13 @@ public class DatabaseService
                     LastMessage = @LastMessage,
                     LastMessageAt = CURRENT_TIMESTAMP;
 
-                INSERT OR IGNORE INTO ConversationSettings (CustomerNumber, BotActive, Priority)
-                VALUES (@CustomerNumber, 1, 'normal');
+                INSERT OR IGNORE INTO ConversationSettings (CustomerNumber, BotActive, Priority, InactivityNudgeSent)
+                VALUES (@CustomerNumber, 1, 'normal', 0);
+
+                UPDATE ConversationSettings
+                SET InactivityNudgeSent = 0,
+                    UpdatedAt = CURRENT_TIMESTAMP
+                WHERE CustomerNumber = @CustomerNumber;
             """;
             cmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
             cmd.Parameters.AddWithValue("@Name", fallbackName);
@@ -1512,8 +1523,13 @@ public class DatabaseService
                 INSERT OR IGNORE INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, DealValue, UnreadCount, LastMessageAt)
                 VALUES (@CustomerNumber, @DefaultName, 'Cliente WhatsApp Directo', 'whatsapp', COALESCE(@Stage, 'lead'), 'Ing. Kely Pacalla', 0.0, 0, CURRENT_TIMESTAMP);
 
-                INSERT OR IGNORE INTO ConversationSettings (CustomerNumber, BotActive, Priority)
-                VALUES (@CustomerNumber, 1, 'normal');
+                INSERT OR IGNORE INTO ConversationSettings (CustomerNumber, BotActive, Priority, InactivityNudgeSent)
+                VALUES (@CustomerNumber, 1, 'normal', 0);
+
+                UPDATE ConversationSettings
+                SET InactivityNudgeSent = 0,
+                    UpdatedAt = CURRENT_TIMESTAMP
+                WHERE CustomerNumber = @CustomerNumber;
 
                 UPDATE ConversationSettings
                 SET BotActive = COALESCE(@BotActive, BotActive),
@@ -1732,9 +1748,85 @@ public class DatabaseService
     }
 
     /// <summary>
-    /// Guarda mensajes de chat para la memoria conversacional.
+    /// Lista sesiones activas de bot donde el último mensaje fue de la IA y el cliente no ha respondido tras N minutos.
+    /// Solo revisa actividad reciente (&lt;= 120 min) para no enviar recordatorios a chats antiguos.
     /// </summary>
-    public async Task SaveMessageAsync(string customerNumber, string role, string message)
+    public async Task<List<string>> GetInactiveBotSessionsAsync(int inactivityMinutes, string? excludeNumber = null)
+    {
+        var list = new List<string>();
+        if (inactivityMinutes <= 0) return list;
+
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT ch.CustomerNumber
+                FROM ChatHistory ch
+                INNER JOIN (
+                    SELECT CustomerNumber, MAX(Id) AS MaxId
+                    FROM ChatHistory
+                    GROUP BY CustomerNumber
+                ) last ON last.MaxId = ch.Id
+                LEFT JOIN ConversationSettings cs ON cs.CustomerNumber = ch.CustomerNumber
+                WHERE COALESCE(cs.BotActive, 1) = 1
+                  AND COALESCE(cs.InactivityNudgeSent, 0) = 0
+                  AND ch.Role = 'model'
+                  AND ch.CreatedAt <= datetime('now', '-' || CAST(@MinMinutes AS TEXT) || ' minutes')
+                  AND ch.CreatedAt >= datetime('now', '-120 minutes')
+                  AND (@Exclude = '' OR ch.CustomerNumber <> @Exclude);
+            """;
+            cmd.Parameters.AddWithValue("@MinMinutes", inactivityMinutes);
+            cmd.Parameters.AddWithValue("@Exclude", (excludeNumber ?? string.Empty).Trim());
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                list.Add(reader.GetString(0));
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR INACTIVIDAD] No se pudieron consultar sesiones inactivas: {ex.Message}");
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Marca el recordatorio de inactividad como enviado para no repetirlo hasta que el cliente vuelva a escribir.
+    /// </summary>
+    public async Task MarkInactivityNudgeSentAsync(string customerNumber)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                INSERT OR IGNORE INTO ConversationSettings (CustomerNumber, BotActive, Priority, InactivityNudgeSent)
+                VALUES (@Num, 1, 'normal', 1);
+
+                UPDATE ConversationSettings
+                SET InactivityNudgeSent = 1,
+                    UpdatedAt = CURRENT_TIMESTAMP
+                WHERE CustomerNumber = @Num;
+            """;
+            cmd.Parameters.AddWithValue("@Num", customerNumber);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO INACTIVIDAD] No se pudo marcar nudge enviado para '{customerNumber}': {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Guarda mensajes de chat para la memoria conversacional y adjuntos multimedia para el CRM.
+    /// </summary>
+    public async Task SaveMessageAsync(
+        string customerNumber,
+        string role,
+        string message,
+        string? mediaUrl = null,
+        string? mediaType = null)
     {
         try
         {
@@ -1742,12 +1834,14 @@ public class DatabaseService
 
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO ChatHistory (CustomerNumber, Role, Message)
-                VALUES (@CustomerNumber, @Role, @Message);
+                INSERT INTO ChatHistory (CustomerNumber, Role, Message, MediaUrl, MediaType)
+                VALUES (@CustomerNumber, @Role, @Message, @MediaUrl, @MediaType);
             """;
             cmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
             cmd.Parameters.AddWithValue("@Role", role);
             cmd.Parameters.AddWithValue("@Message", message);
+            cmd.Parameters.AddWithValue("@MediaUrl", (object?)mediaUrl ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@MediaType", (object?)mediaType ?? DBNull.Value);
             cmd.Prepare();
             await cmd.ExecuteNonQueryAsync();
         }
