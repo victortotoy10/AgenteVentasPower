@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -64,6 +66,7 @@ string MetaAppSecret = Environment.GetEnvironmentVariable("META_APP_SECRET") ?? 
 string PhoneNumberId = Environment.GetEnvironmentVariable("PHONE_NUMBER_ID") ?? "1366071403267166";
 string WhatsAppApiUrl = $"https://graph.facebook.com/v20.0/{PhoneNumberId}/messages";
 string GeminiModelId = Environment.GetEnvironmentVariable("GEMINI_MODEL") ?? "gemini-2.5-flash";
+string GeminiFallbackModelId = (Environment.GetEnvironmentVariable("GEMINI_FALLBACK_MODEL") ?? "gemini-2.5-flash-lite").Trim();
 
 static string NormalizeEcuadorPhone(string? raw)
 {
@@ -84,6 +87,7 @@ var webhookQueue = Channel.CreateUnbounded<WebhookWorkItem>(new UnboundedChannel
     SingleReader = true,
     SingleWriter = false
 });
+var customerLocks = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
 
 var regexPauseHandoff = new Regex(
     @"\b(hablar\s+con\s+(?:un[ao]?\s+)?(?:asesor[a]?|human[oa]|persona|ejecutiv[oa]|vendedor[a]?|alguien|kely|kelly|ingenier[ao])|atenci[oó]n\s+personalizada|p[aá]same\s+con|comun[ií]came|necesito\s+(?:cr[eé]dito|plazo)|d[ií]as\s+de\s+plazo|cr[eé]dito\s+(?:comercial|directo)|descuento\s+(?:por\s+)?volumen|reclamo|queja|garant[ií]a|no\s+me\s+sirve)\b",
@@ -264,12 +268,22 @@ async Task<string> ConsultarGemini(
     try
     {
         // 2. Buscar productos coincidentes en el Catálogo Multimarca (RAG Local con Telemetría de Demanda)
-        var productos = await dbService.SearchProductsAsync(mensajeSanitizado, limit: 6, customerNumber: numeroCliente);
+        var swSearch = Stopwatch.StartNew();
+        var productos = await dbService.SearchProductsAsync(mensajeSanitizado, limit: 5, customerNumber: numeroCliente);
+        swSearch.Stop();
+        Console.WriteLine($"[RAG SQLITE] '{numeroCliente}' -> {productos.Count} resultados en {swSearch.ElapsedMilliseconds}ms");
 
         // 3. Generar Canary Token criptográfico efímero para detectar fugas del System Prompt
         var canaryToken = securityService.GenerateCanaryToken();
 
-        // 4. CAPA 3: Ensamblar Prompt Hardening con Delimitación Estricta XML
+        // 4. CAPA 3: Ensamblar Prompt Hardening con Delimitación Estricta XML (compactado para ahorro de tokens)
+        static string TruncateField(string? value, int maxLen)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "";
+            var s = value.Trim();
+            return s.Length <= maxLen ? s : s[..(maxLen - 3)] + "...";
+        }
+
         var promptBuilder = new StringBuilder();
 
         promptBuilder.AppendLine("<catalogo_disponible>");
@@ -281,7 +295,9 @@ async Task<string> ConsultarGemini(
                 var priceInfo = p.Price > 0.0
                     ? $" | PVP Lista (sin IVA): ${p.Price.ToString("0.00", usCulture)} USD/{p.Unit} | Stock ref: {p.Stock}"
                     : " | Precio: Bajo consulta con Ing. Kely Pacalla";
-                promptBuilder.AppendLine($"- [{p.Brand} | {p.BusinessLine}] {p.Name} (Cód: {p.Code} | Serie: {p.Series}) | Familia: {p.Family}{priceInfo} | Specs: {p.TechnicalSpecs} | Aplicación: {p.Application}");
+                var specsShort = TruncateField(p.TechnicalSpecs, 180);
+                var appShort = TruncateField(p.Application, 100);
+                promptBuilder.AppendLine($"- [{p.Brand} | {p.BusinessLine}] {p.Name} (Cód: {p.Code} | Serie: {p.Series}) | Familia: {p.Family}{priceInfo} | Specs: {specsShort} | Aplicación: {appShort}");
             }
         }
         else
@@ -391,43 +407,37 @@ async Task<string> ConsultarGemini(
                - Tono de asesor comercial estrella: empático, positivo, resolutivo, seguro y sin saturar al cliente con marcas innecesarias.
             """;
 
-        // 5. Invocar el modelo Gemini (Multimodal nativo o texto según corresponda)
-        var googleAi = new GoogleAI(apiKey: apiKey);
-        var model = googleAi.GenerativeModel(
-            model: GeminiModelId,
-            systemInstruction: new Content(hardenedSystemInstruction, "system")
+        // 5. Invocar Gemini con timeout estricto y modelo fallback ante 429/latencia alta
+        var hasMedia = imageBytes != null && imageBytes.Length > 0;
+        var timeoutSeconds = hasMedia ? 40 : 25;
+
+        GenerateContentResponse? response = await InvokeGeminiWithTimeoutAsync(
+            apiKey,
+            GeminiModelId,
+            GeminiFallbackModelId,
+            hardenedSystemInstruction,
+            async model =>
+            {
+                if (hasMedia)
+                {
+                    var parts = new List<IPart>
+                    {
+                        new TextData { Text = promptCompleto },
+                        new InlineData
+                        {
+                            Data = Convert.ToBase64String(imageBytes!),
+                            MimeType = imageMimeType ?? "image/jpeg"
+                        }
+                    };
+                    return await model.GenerateContent(parts);
+                }
+                return await model.GenerateContent(promptCompleto);
+            },
+            timeoutSeconds,
+            $"Chat:{numeroCliente}"
         );
 
-        GenerateContentResponse? response;
-        if (imageBytes != null && imageBytes.Length > 0)
-        {
-            var parts = new List<IPart>
-            {
-                new TextData { Text = promptCompleto },
-                new InlineData
-                {
-                    Data = Convert.ToBase64String(imageBytes),
-                    MimeType = imageMimeType ?? "image/jpeg"
-                }
-            };
-            response = await model.GenerateContent(parts);
-        }
-        else
-        {
-            response = await model.GenerateContent(promptCompleto);
-        }
-
         var respuestaBruta = response?.Text?.Trim() ?? string.Empty;
-
-        if (string.IsNullOrWhiteSpace(respuestaBruta))
-        {
-            respuestaBruta = "¡Hola! Gracias por comunicarte con Power ElectriMK. ¿En qué producto o material eléctrico te podemos asesorar hoy?";
-        }
-
-        // CAPA 5: Guardrail de Salida - Validar fuga de Canary Token y sanitizar enlaces Markdown
-        var outputCheck = securityService.ValidateOutput(numeroCliente, respuestaBruta, canaryToken);
-        var respuestaFinal = outputCheck.CleanText;
-        var respuestaSinTag = Regex.Replace(respuestaFinal, @"\[\[PROFORMA_REF:[^\]]*\]\]", string.Empty, RegexOptions.IgnoreCase).Trim();
 
         // 6. Guardar la conversación en SQLite para persistir la memoria
         var esAudio = !string.IsNullOrWhiteSpace(imageMimeType) &&
@@ -439,6 +449,22 @@ async Task<string> ConsultarGemini(
                 : (imageBytes != null
                     ? $"[Fotografía técnica adjunta] {mensajeCliente}"
                     : (!string.IsNullOrWhiteSpace(documentContext) ? $"[Documento Excel/CSV de proyecto adjunto] {mensajeCliente}" : mensajeCliente)));
+
+        if (response == null || string.IsNullOrWhiteSpace(respuestaBruta))
+        {
+            var fallbackReply = esConversacionEnCurso
+                ? "Recibimos tu consulta. La *Ing. Kely Pacalla* revisa el detalle en catálogo y te confirma por este mismo chat enseguida."
+                : "¡Hola! Gracias por comunicarte con Power ElectriMK. Hemos recibido tu requerimiento y enseguida nuestro equipo te responde por aquí.";
+            await dbService.SaveMessageAsync(numeroCliente, "user", msgHistorial);
+            await dbService.SaveMessageAsync(numeroCliente, "model", fallbackReply);
+            return fallbackReply;
+        }
+
+        // CAPA 5: Guardrail de Salida - Validar fuga de Canary Token y sanitizar enlaces Markdown
+        var outputCheck = securityService.ValidateOutput(numeroCliente, respuestaBruta, canaryToken);
+        var respuestaFinal = outputCheck.CleanText;
+        var respuestaSinTag = Regex.Replace(respuestaFinal, @"\[\[PROFORMA_REF:[^\]]*\]\]", string.Empty, RegexOptions.IgnoreCase).Trim();
+
         await dbService.SaveMessageAsync(numeroCliente, "user", msgHistorial);
         await dbService.SaveMessageAsync(numeroCliente, "model", string.IsNullOrWhiteSpace(respuestaSinTag) ? respuestaFinal : respuestaSinTag);
 
@@ -671,7 +697,74 @@ async Task<bool> EnviarDocumentoWhatsAppAsync(string numeroDestino, byte[] pdfBy
 }
 
 // =========================================================================
-// Cola Asíncrona de Webhook, Traspaso a Asesora y Comandos WhatsApp
+// Helper resiliente de llamada a Gemini (Timeout estricto + Fallback)
+// =========================================================================
+async Task<GenerateContentResponse?> InvokeGeminiWithTimeoutAsync(
+    string apiKey,
+    string primaryModel,
+    string fallbackModel,
+    string? systemInstruction,
+    Func<GenerativeModel, Task<GenerateContentResponse?>> callFactory,
+    int timeoutSeconds,
+    string logContext)
+{
+    async Task<(bool Ok, GenerateContentResponse? Response, bool Retriable)> TryOnceAsync(string modelId, int secs)
+    {
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            var ai = new GoogleAI(apiKey: apiKey);
+            var model = string.IsNullOrWhiteSpace(systemInstruction)
+                ? ai.GenerativeModel(model: modelId)
+                : ai.GenerativeModel(model: modelId, systemInstruction: new Content(systemInstruction, "system"));
+
+            var genTask = callFactory(model);
+            var winner = await Task.WhenAny(genTask, Task.Delay(TimeSpan.FromSeconds(secs)));
+            sw.Stop();
+
+            if (winner != genTask)
+            {
+                Console.WriteLine($"[GEMINI TIMEOUT] {logContext} ({modelId}) excedió {secs}s.");
+                _ = genTask.ContinueWith(t => { var _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                return (false, null, true);
+            }
+
+            var resp = await genTask;
+            Console.WriteLine($"[GEMINI OK] {logContext} ({modelId}) en {sw.ElapsedMilliseconds}ms");
+            return (true, resp, false);
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            var msg = ex.Message ?? string.Empty;
+            var isQuota = msg.Contains("429", StringComparison.OrdinalIgnoreCase) ||
+                          msg.Contains("RESOURCE_EXHAUSTED", StringComparison.OrdinalIgnoreCase) ||
+                          msg.Contains("quota", StringComparison.OrdinalIgnoreCase) ||
+                          msg.Contains("503", StringComparison.OrdinalIgnoreCase);
+            Console.WriteLine(isQuota
+                ? $"[GEMINI QUOTA/429] {logContext} ({modelId}) en {sw.ElapsedMilliseconds}ms: {msg}"
+                : $"[GEMINI ERROR] {logContext} ({modelId}) en {sw.ElapsedMilliseconds}ms: {msg}");
+            return (false, null, true);
+        }
+    }
+
+    var first = await TryOnceAsync(primaryModel, timeoutSeconds);
+    if (first.Ok) return first.Response;
+
+    if (first.Retriable &&
+        !string.IsNullOrWhiteSpace(fallbackModel) &&
+        !string.Equals(fallbackModel, primaryModel, StringComparison.OrdinalIgnoreCase))
+    {
+        Console.WriteLine($"[GEMINI FALLBACK] Reintentando {logContext} con modelo '{fallbackModel}'...");
+        var second = await TryOnceAsync(fallbackModel, Math.Min(timeoutSeconds, 20));
+        if (second.Ok) return second.Response;
+    }
+
+    return null;
+}
+
+// =========================================================================
+// Cola Asíncrona de Webhook, Concurrencia por Cliente y Carril Rápido Asesora
 // =========================================================================
 async Task ProcessWebhookQueueAsync(
     DatabaseService dbService,
@@ -683,14 +776,30 @@ async Task ProcessWebhookQueueAsync(
     {
         await foreach (var item in webhookQueue.Reader.ReadAllAsync(ct))
         {
-            try
+            var rawFrom = item.Message.From ?? "";
+            var isAdvisorCmd = !string.IsNullOrWhiteSpace(AdvisorWhatsAppNumber) &&
+                               NormalizeEcuadorPhone(rawFrom) == AdvisorWhatsAppNumber &&
+                               item.Message.Type == "text" &&
+                               (item.Message.Text?.Body ?? "").TrimStart().StartsWith('/');
+            var lockKey = isAdvisorCmd ? "__ADVISOR_CMD__" : (string.IsNullOrWhiteSpace(rawFrom) ? "__ANON__" : rawFrom);
+            var sem = customerLocks.GetOrAdd(lockKey, _ => new SemaphoreSlim(1, 1));
+
+            _ = Task.Run(async () =>
             {
-                await ProcessSingleMessageAsync(item, dbService, securityService);
-            }
-            catch (Exception ex)
-            {
-                logger.LogError(ex, "Error procesando mensaje encolado de {From}.", item.Message.From);
-            }
+                await sem.WaitAsync(ct);
+                try
+                {
+                    await ProcessSingleMessageAsync(item, dbService, securityService);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "Error procesando mensaje encolado de {From}.", rawFrom);
+                }
+                finally
+                {
+                    sem.Release();
+                }
+            }, ct);
         }
     }
     catch (OperationCanceledException)
@@ -1163,14 +1272,20 @@ async Task<string> GenerarResumenHandoffAsync(List<ChatRecord> historial, string
             transcript.AppendLine($"{actor}: {h.Message}");
         }
 
-        var googleAi = new GoogleAI(apiKey: apiKey);
-        var model = googleAi.GenerativeModel(model: GeminiModelId);
         var prompt = $"""
             Resume en UNA SOLA LÍNEA de máximo 240 caracteres, sin saltos de línea ni asteriscos, qué materiales o códigos pide el cliente, cantidad y empresa/ciudad si la indicó.
             Conversación:
             {transcript}
             """;
-        var resp = await model.GenerateContent(prompt);
+        var resp = await InvokeGeminiWithTimeoutAsync(
+            apiKey,
+            string.IsNullOrWhiteSpace(GeminiFallbackModelId) ? GeminiModelId : GeminiFallbackModelId,
+            "",
+            null,
+            model => model.GenerateContent(prompt),
+            10,
+            "HandoffSummary"
+        );
         var clean = Regex.Replace((resp?.Text ?? "").Replace("\r", " ").Replace("\n", " "), @"\s{2,}", " ").Trim();
         if (!string.IsNullOrWhiteSpace(clean))
         {
