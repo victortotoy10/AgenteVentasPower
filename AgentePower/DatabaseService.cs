@@ -1,10 +1,33 @@
 using Microsoft.Data.Sqlite;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 
 namespace AgentePower;
 
 public record ChatRecord(string Role, string Message);
+
+public record ConversationState(
+    string CustomerNumber,
+    bool BotActive,
+    string Priority,
+    string Stage,
+    string Name,
+    string? InternalNotes,
+    string? HandoffReason,
+    DateTime? LastNotifiedAt
+);
+
+public record PendingLeadInfo(
+    string CustomerNumber,
+    string Name,
+    string Stage,
+    string Priority,
+    bool BotActive,
+    int UnreadCount,
+    string LastMessage,
+    string LastMessageAt
+);
 
 /// <summary>
 /// Entidad de producto técnico industrial optimizada para Compras y Técnicos (Sin precios).
@@ -50,6 +73,7 @@ public class DatabaseService
         pragmaCmd.CommandText = """
             PRAGMA journal_mode = WAL;          -- Concurrencia alta de lectura y escritura
             PRAGMA synchronous = NORMAL;        -- Minimiza esperas de I/O a disco
+            PRAGMA busy_timeout = 5000;         -- Espera ante contención compartida con CRM
             PRAGMA cache_size = -64000;         -- 64 MB de caché en RAM para páginas e índices
             PRAGMA temp_store = MEMORY;         -- Almacenamiento temporal en RAM
         """;
@@ -159,6 +183,58 @@ public class DatabaseService
             CREATE INDEX IF NOT EXISTS idx_analytics_created ON ProductSearchAnalytics (CreatedAt);
         """;
         analyticsCmd.ExecuteNonQuery();
+
+        // 4c. Tablas compatibles con Power ElectriMK CRM (Traspaso a Humano + Idempotencia wamid)
+        using var handoffSchemaCmd = connection.CreateCommand();
+        handoffSchemaCmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS Contacts (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                CustomerNumber TEXT UNIQUE NOT NULL,
+                Name TEXT NOT NULL,
+                Company TEXT,
+                Channel TEXT DEFAULT 'whatsapp',
+                Stage TEXT DEFAULT 'lead',
+                AssignedAdvisor TEXT DEFAULT 'Ing. Kely Pacalla',
+                DealValue REAL DEFAULT 0.0,
+                UnreadCount INTEGER DEFAULT 0,
+                LastMessage TEXT,
+                LastMessageAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_contacts_lastmsg ON Contacts (LastMessageAt DESC);
+
+            CREATE TABLE IF NOT EXISTS ConversationSettings (
+                CustomerNumber TEXT PRIMARY KEY,
+                BotActive INTEGER DEFAULT 1,
+                Priority TEXT DEFAULT 'normal',
+                InternalNotes TEXT,
+                HandoffReason TEXT,
+                LastNotifiedAt DATETIME,
+                UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS ProcessedWebhookMessages (
+                MessageId TEXT PRIMARY KEY,
+                CustomerNumber TEXT,
+                ProcessedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+        """;
+        handoffSchemaCmd.ExecuteNonQuery();
+
+        foreach (var alterSql in new[]
+        {
+            "ALTER TABLE ConversationSettings ADD COLUMN HandoffReason TEXT;",
+            "ALTER TABLE ConversationSettings ADD COLUMN LastNotifiedAt DATETIME;"
+        })
+        {
+            try
+            {
+                using var alterHandoff = connection.CreateCommand();
+                alterHandoff.CommandText = alterSql;
+                alterHandoff.ExecuteNonQuery();
+            }
+            catch { }
+        }
 
         // 5. Sembrar catálogo inicial verificado de las 6 líneas clave
         SeedCatalogIfEmpty(connection);
@@ -1190,6 +1266,336 @@ public class DatabaseService
         return results;
     }
 
+    private async Task<SqliteConnection> OpenConnectionAsync()
+    {
+        var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync();
+        await using var pragma = connection.CreateCommand();
+        pragma.CommandText = "PRAGMA busy_timeout = 5000;";
+        await pragma.ExecuteNonQueryAsync();
+        return connection;
+    }
+
+    /// <summary>
+    /// Registra un identificador único de mensaje (wamid) para evitar reintentos duplicados del webhook.
+    /// </summary>
+    public async Task<bool> TryMarkMessageProcessedAsync(string messageId, string customerNumber)
+    {
+        if (string.IsNullOrWhiteSpace(messageId)) return true;
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                INSERT OR IGNORE INTO ProcessedWebhookMessages (MessageId, CustomerNumber)
+                VALUES (@MessageId, @CustomerNumber);
+            """;
+            cmd.Parameters.AddWithValue("@MessageId", messageId.Trim());
+            cmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
+            var affected = await cmd.ExecuteNonQueryAsync();
+
+            if (affected > 0 && Random.Shared.Next(25) == 0)
+            {
+                await using var pruneCmd = connection.CreateCommand();
+                pruneCmd.CommandText = "DELETE FROM ProcessedWebhookMessages WHERE ProcessedAt < datetime('now', '-3 days');";
+                await pruneCmd.ExecuteNonQueryAsync();
+            }
+
+            return affected > 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO IDEMPOTENCIA] No se pudo verificar wamid '{messageId}': {ex.Message}");
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Crea o actualiza la ficha del contacto en Contacts y asegura su fila en ConversationSettings.
+    /// </summary>
+    public async Task UpsertContactOnIncomingMessageAsync(string customerNumber, string? profileName, string messagePreview, bool incrementUnread = true)
+    {
+        try
+        {
+            var cleanPreview = messagePreview.Length > 240 ? messagePreview[..240] : messagePreview;
+            var fallbackName = string.IsNullOrWhiteSpace(profileName) ? $"Cliente {customerNumber}" : profileName.Trim();
+
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, DealValue, UnreadCount, LastMessage, LastMessageAt)
+                VALUES (@CustomerNumber, @Name, 'Cliente WhatsApp Directo', 'whatsapp', 'lead', 'Ing. Kely Pacalla', 0.0, @InitialUnread, @LastMessage, CURRENT_TIMESTAMP)
+                ON CONFLICT(CustomerNumber) DO UPDATE SET
+                    Name = CASE
+                        WHEN @HasProfileName = 1 AND (Contacts.Name LIKE 'Cliente %' OR Contacts.Name = '' OR Contacts.Name IS NULL)
+                        THEN @Name
+                        ELSE Contacts.Name
+                    END,
+                    UnreadCount = CASE WHEN @IncrementUnread = 1 THEN COALESCE(Contacts.UnreadCount, 0) + 1 ELSE COALESCE(Contacts.UnreadCount, 0) END,
+                    LastMessage = @LastMessage,
+                    LastMessageAt = CURRENT_TIMESTAMP;
+
+                INSERT OR IGNORE INTO ConversationSettings (CustomerNumber, BotActive, Priority)
+                VALUES (@CustomerNumber, 1, 'normal');
+            """;
+            cmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
+            cmd.Parameters.AddWithValue("@Name", fallbackName);
+            cmd.Parameters.AddWithValue("@HasProfileName", string.IsNullOrWhiteSpace(profileName) ? 0 : 1);
+            cmd.Parameters.AddWithValue("@InitialUnread", incrementUnread ? 1 : 0);
+            cmd.Parameters.AddWithValue("@IncrementUnread", incrementUnread ? 1 : 0);
+            cmd.Parameters.AddWithValue("@LastMessage", cleanPreview);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO CONTACTO] Error actualizando Contacts para '{customerNumber}': {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Actualiza la vista previa del último mensaje del contacto (respuesta IA o de asesora).
+    /// </summary>
+    public async Task UpdateContactLastMessageAsync(string customerNumber, string messagePreview, bool resetUnread = false)
+    {
+        try
+        {
+            var cleanPreview = messagePreview.Length > 240 ? messagePreview[..240] : messagePreview;
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                UPDATE Contacts
+                SET LastMessage = @LastMessage,
+                    LastMessageAt = CURRENT_TIMESTAMP,
+                    UnreadCount = CASE WHEN @ResetUnread = 1 THEN 0 ELSE COALESCE(UnreadCount, 0) END
+                WHERE CustomerNumber = @CustomerNumber;
+            """;
+            cmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
+            cmd.Parameters.AddWithValue("@LastMessage", cleanPreview);
+            cmd.Parameters.AddWithValue("@ResetUnread", resetUnread ? 1 : 0);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO CONTACTO] Error actualizando LastMessage para '{customerNumber}': {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Lee el estado actual del control Bot IA vs. Asesor Humano para una conversación.
+    /// </summary>
+    public async Task<ConversationState> GetConversationStateAsync(string customerNumber)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT
+                    COALESCE(s.BotActive, 1),
+                    COALESCE(s.Priority, 'normal'),
+                    COALESCE(c.Stage, 'lead'),
+                    COALESCE(c.Name, @DefaultName),
+                    s.InternalNotes,
+                    s.HandoffReason,
+                    s.LastNotifiedAt
+                FROM (SELECT @CustomerNumber AS Num) base
+                LEFT JOIN Contacts c ON c.CustomerNumber = base.Num
+                LEFT JOIN ConversationSettings s ON s.CustomerNumber = base.Num
+                LIMIT 1;
+            """;
+            cmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
+            cmd.Parameters.AddWithValue("@DefaultName", $"Cliente {customerNumber}");
+
+            await using var reader = await cmd.ExecuteReaderAsync();
+            if (await reader.ReadAsync())
+            {
+                DateTime? lastNotified = null;
+                if (!reader.IsDBNull(6))
+                {
+                    var rawDt = reader.GetString(6);
+                    if (DateTime.TryParse(rawDt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed))
+                    {
+                        lastNotified = parsed;
+                    }
+                }
+                return new ConversationState(
+                    CustomerNumber: customerNumber,
+                    BotActive: reader.GetInt32(0) != 0,
+                    Priority: reader.GetString(1),
+                    Stage: reader.GetString(2),
+                    Name: reader.GetString(3),
+                    InternalNotes: reader.IsDBNull(4) ? null : reader.GetString(4),
+                    HandoffReason: reader.IsDBNull(5) ? null : reader.GetString(5),
+                    LastNotifiedAt: lastNotified
+                );
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR ESTADO] No se pudo leer estado de '{customerNumber}': {ex.Message}");
+        }
+
+        return new ConversationState(customerNumber, true, "normal", "lead", $"Cliente {customerNumber}", null, null, null);
+    }
+
+    /// <summary>
+    /// Actualiza selectivamente los campos de estado de sesión/traspaso de un cliente.
+    /// </summary>
+    public async Task SetConversationStateAsync(
+        string customerNumber,
+        bool? botActive = null,
+        string? priority = null,
+        string? stage = null,
+        string? internalNotes = null,
+        string? handoffReason = null,
+        bool markNotified = false)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                INSERT OR IGNORE INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, DealValue, UnreadCount, LastMessageAt)
+                VALUES (@CustomerNumber, @DefaultName, 'Cliente WhatsApp Directo', 'whatsapp', COALESCE(@Stage, 'lead'), 'Ing. Kely Pacalla', 0.0, 0, CURRENT_TIMESTAMP);
+
+                INSERT OR IGNORE INTO ConversationSettings (CustomerNumber, BotActive, Priority)
+                VALUES (@CustomerNumber, 1, 'normal');
+
+                UPDATE ConversationSettings
+                SET BotActive = COALESCE(@BotActive, BotActive),
+                    Priority = COALESCE(@Priority, Priority),
+                    InternalNotes = COALESCE(@InternalNotes, InternalNotes),
+                    HandoffReason = COALESCE(@HandoffReason, HandoffReason),
+                    LastNotifiedAt = CASE WHEN @MarkNotified = 1 THEN CURRENT_TIMESTAMP ELSE LastNotifiedAt END,
+                    UpdatedAt = CURRENT_TIMESTAMP
+                WHERE CustomerNumber = @CustomerNumber;
+
+                UPDATE Contacts
+                SET Stage = COALESCE(@Stage, Stage),
+                    AssignedAdvisor = 'Ing. Kely Pacalla'
+                WHERE CustomerNumber = @CustomerNumber AND @Stage IS NOT NULL;
+            """;
+            cmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
+            cmd.Parameters.AddWithValue("@DefaultName", $"Cliente {customerNumber}");
+            cmd.Parameters.AddWithValue("@BotActive", botActive.HasValue ? (botActive.Value ? 1 : 0) : DBNull.Value);
+            cmd.Parameters.AddWithValue("@Priority", (object?)priority ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@Stage", (object?)stage ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@InternalNotes", (object?)internalNotes ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@HandoffReason", (object?)handoffReason ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@MarkNotified", markNotified ? 1 : 0);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR ESTADO] No se pudo actualizar estado de '{customerNumber}': {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Lista las conversaciones pendientes de atención humana o con cotización solicitada.
+    /// </summary>
+    public async Task<List<PendingLeadInfo>> GetPendingHandoffLeadsAsync(int limit = 10)
+    {
+        var list = new List<PendingLeadInfo>();
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT
+                    c.CustomerNumber,
+                    COALESCE(c.Name, c.CustomerNumber),
+                    COALESCE(c.Stage, 'lead'),
+                    COALESCE(s.Priority, 'normal'),
+                    COALESCE(s.BotActive, 1),
+                    COALESCE(c.UnreadCount, 0),
+                    COALESCE(c.LastMessage, ''),
+                    COALESCE(c.LastMessageAt, '')
+                FROM Contacts c
+                LEFT JOIN ConversationSettings s ON c.CustomerNumber = s.CustomerNumber
+                WHERE COALESCE(s.BotActive, 1) = 0
+                   OR c.Stage IN ('quote_requested', 'negotiation')
+                   OR COALESCE(s.Priority, 'normal') IN ('high', 'urgent')
+                ORDER BY COALESCE(s.BotActive, 1) ASC, c.LastMessageAt DESC
+                LIMIT @Limit;
+            """;
+            cmd.Parameters.AddWithValue("@Limit", limit);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                list.Add(new PendingLeadInfo(
+                    CustomerNumber: reader.GetString(0),
+                    Name: reader.GetString(1),
+                    Stage: reader.GetString(2),
+                    Priority: reader.GetString(3),
+                    BotActive: reader.GetInt32(4) != 0,
+                    UnreadCount: reader.GetInt32(5),
+                    LastMessage: reader.GetString(6),
+                    LastMessageAt: reader.GetString(7)
+                ));
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR LEADS] No se pudieron listar pendientes: {ex.Message}");
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Resuelve un número ingresado por la asesora (ej. 0991234567, 991234567 o 593991234567) al CustomerNumber almacenado.
+    /// </summary>
+    public async Task<string?> ResolveCustomerNumberAsync(string inputNumber)
+    {
+        var digits = new string((inputNumber ?? "").Where(char.IsDigit).ToArray());
+        if (digits.Length < 8) return null;
+
+        var candidates = new HashSet<string>(StringComparer.Ordinal) { digits };
+        if (digits.StartsWith("0") && digits.Length == 10)
+        {
+            candidates.Add("593" + digits[1..]);
+        }
+        else if (digits.Length == 9 && digits.StartsWith("9"))
+        {
+            candidates.Add("593" + digits);
+        }
+        var tail9 = digits.Length >= 9 ? digits[^9..] : digits;
+
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT CustomerNumber FROM (
+                    SELECT CustomerNumber, LastMessageAt AS Ts FROM Contacts
+                    UNION ALL
+                    SELECT CustomerNumber, CreatedAt AS Ts FROM ChatHistory
+                )
+                WHERE CustomerNumber IN (@C1, @C2)
+                   OR CustomerNumber LIKE '%' || @Tail
+                ORDER BY Ts DESC
+                LIMIT 1;
+            """;
+            var candList = candidates.ToList();
+            cmd.Parameters.AddWithValue("@C1", candList[0]);
+            cmd.Parameters.AddWithValue("@C2", candList.Count > 1 ? candList[1] : candList[0]);
+            cmd.Parameters.AddWithValue("@Tail", tail9);
+            var result = await cmd.ExecuteScalarAsync();
+            if (result != null && result != DBNull.Value)
+            {
+                return Convert.ToString(result);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR RESOLVE NUMBER] {ex.Message}");
+        }
+
+        if (digits.StartsWith("0") && digits.Length == 10) return "593" + digits[1..];
+        if (digits.Length == 9 && digits.StartsWith("9")) return "593" + digits;
+        return digits;
+    }
+
     /// <summary>
     /// Guarda mensajes de chat para la memoria conversacional.
     /// </summary>
@@ -1197,8 +1603,7 @@ public class DatabaseService
     {
         try
         {
-            await using var connection = new SqliteConnection(_connectionString);
-            await connection.OpenAsync();
+            await using var connection = await OpenConnectionAsync();
 
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
@@ -1225,19 +1630,18 @@ public class DatabaseService
         var list = new List<ChatRecord>();
         try
         {
-            await using var connection = new SqliteConnection(_connectionString);
-            await connection.OpenAsync();
+            await using var connection = await OpenConnectionAsync();
 
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
                 SELECT Role, Message FROM (
-                    SELECT Role, Message, CreatedAt 
-                    FROM ChatHistory 
-                    WHERE CustomerNumber = @CustomerNumber 
-                    ORDER BY CreatedAt DESC 
+                    SELECT Id, Role, Message, CreatedAt
+                    FROM ChatHistory
+                    WHERE CustomerNumber = @CustomerNumber
+                    ORDER BY CreatedAt DESC, Id DESC
                     LIMIT @Limit
-                ) sub 
-                ORDER BY CreatedAt ASC;
+                ) sub
+                ORDER BY CreatedAt ASC, Id ASC;
             """;
             cmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
             cmd.Parameters.AddWithValue("@Limit", limit);

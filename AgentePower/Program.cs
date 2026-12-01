@@ -2,6 +2,8 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using System.Threading.Channels;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using System.Threading.RateLimiting;
@@ -53,7 +55,7 @@ app.Use(async (context, next) =>
 });
 
 // =========================================================================
-// Constantes de configuración para WhatsApp Cloud API y Gemini
+// Constantes de configuración para WhatsApp Cloud API, Gemini y Traspaso Humano
 // =========================================================================
 string VerifyToken = Environment.GetEnvironmentVariable("VERIFY_TOKEN") ?? "PowerElectriMK_Token_2026";
 string MetaAccessToken = Environment.GetEnvironmentVariable("META_TOKEN") ?? "";
@@ -61,6 +63,36 @@ string MetaAppSecret = Environment.GetEnvironmentVariable("META_APP_SECRET") ?? 
 string PhoneNumberId = Environment.GetEnvironmentVariable("PHONE_NUMBER_ID") ?? "1366071403267166";
 string WhatsAppApiUrl = $"https://graph.facebook.com/v20.0/{PhoneNumberId}/messages";
 string GeminiModelId = Environment.GetEnvironmentVariable("GEMINI_MODEL") ?? "gemini-2.5-flash";
+
+static string NormalizeEcuadorPhone(string? raw)
+{
+    var digits = new string((raw ?? "").Where(char.IsDigit).ToArray());
+    if (digits.StartsWith("0") && digits.Length == 10) return "593" + digits[1..];
+    if (digits.Length == 9 && digits.StartsWith("9")) return "593" + digits;
+    return digits;
+}
+
+string AdvisorWhatsAppNumber = NormalizeEcuadorPhone(Environment.GetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER") ?? "593998089908");
+string AdvisorTemplateName = (Environment.GetEnvironmentVariable("ADVISOR_TEMPLATE_NAME") ?? "").Trim();
+string AdvisorTemplateLang = (Environment.GetEnvironmentVariable("ADVISOR_TEMPLATE_LANG") ?? "es").Trim();
+string CrmBaseUrl = (Environment.GetEnvironmentVariable("CRM_BASE_URL") ?? "https://crm.powerelectrimk.com").TrimEnd('/');
+string InternalApiKey = Environment.GetEnvironmentVariable("INTERNAL_API_KEY") ?? "";
+
+var webhookQueue = Channel.CreateUnbounded<WebhookWorkItem>(new UnboundedChannelOptions
+{
+    SingleReader = true,
+    SingleWriter = false
+});
+
+var regexPauseHandoff = new Regex(
+    @"\b(hablar\s+con\s+(?:un[ao]?\s+)?(?:asesor[a]?|human[oa]|persona|ejecutiv[oa]|vendedor[a]?|alguien|kely|kelly|ingenier[ao])|atenci[oó]n\s+personalizada|p[aá]same\s+con|comun[ií]came|necesito\s+(?:cr[eé]dito|plazo)|d[ií]as\s+de\s+plazo|cr[eé]dito\s+(?:comercial|directo)|descuento\s+(?:por\s+)?volumen|reclamo|queja|garant[ií]a|no\s+me\s+sirve)\b",
+    RegexOptions.IgnoreCase | RegexOptions.Compiled);
+var regexQuoteIntent = new Regex(
+    @"\b(cotiz(?:ar|aci[oó]n|aciones|enme|ame)|proforma(?:s|me|r)?|precio(?:s)?|cu[aá]nto\s+(?:cuesta|vale|sale)|valor\s+(?:unitario|total)|presupuesto|orden\s+de\s+compra|factur(?:a|aci[oó]n)|unidades|cantidad(?:es)?|stock|disponibilidad|tiempo\s+de\s+entrega)\b",
+    RegexOptions.IgnoreCase | RegexOptions.Compiled);
+var regexFollowupData = new Regex(
+    @"(\b\d+\s*(?:unidad(?:es)?|piezas?|pzas?|mts?|metros?|rollos?|cajas?|equipos?|tablero(?:s)?)\b|\b(?:guayaquil|quito|cuenca|manta|ambato|machala|santo\s+domingo|daule|samborond[oó]n|dur[aá]n|portoviejo|loja|riobamba|ibarra|ecuador|empresa|constructora|s\.a\.|c[ií]a|ltda|ruc)\b)",
+    RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
 // =========================================================================
 // Políticas de System Prompt y Ciberseguridad integradas en ConsultarGemini
@@ -144,111 +176,26 @@ app.MapPost("/api/whatsapp/webhook", async (
                     continue;
                 }
 
+                var contacts = change.Value?.Contacts;
+
                 foreach (var message in messages)
                 {
                     var numeroCliente = message.From;
                     if (string.IsNullOrWhiteSpace(numeroCliente)) continue;
 
-                    // Caso A: Mensaje de Texto Convencional
-                    if (message.Type == "text" && message.Text != null)
+                    // Deduplicación idempotente por wamid para evitar respuestas duplicadas si Meta reintenta
+                    if (!string.IsNullOrWhiteSpace(message.Id) &&
+                        !await dbService.TryMarkMessageProcessedAsync(message.Id, numeroCliente))
                     {
-                        var textoMensaje = message.Text.Body ?? string.Empty;
-                        Console.WriteLine($"[NUEVO MENSAJE TEXTO] De: {numeroCliente} - Texto: {textoMensaje}");
-
-                        // Consultar a Gemini alimentándolo con memoria conversacional, catálogo y defensas de ciberseguridad
-                        var respuestaIa = await ConsultarGemini(numeroCliente, textoMensaje, dbService, securityService);
-                        Console.WriteLine($"[RESPUESTA GEMINI IA] Para: {numeroCliente} - Respuesta: {respuestaIa}");
-
-                        // Responder al cliente por WhatsApp
-                        await EnviarMensajeWhatsApp(numeroCliente, respuestaIa);
+                        logger.LogInformation("Mensaje duplicado ignorado (wamid: {MessageId}, de: {From}).", message.Id, numeroCliente);
+                        continue;
                     }
-                    // Caso B: Mensaje con Imagen (Multimodal con Blindaje contra Inyecciones Visuales de Prompt)
-                    else if (message.Type == "image" && message.Image != null && !string.IsNullOrWhiteSpace(message.Image.Id))
-                    {
-                        var caption = message.Image.Caption ?? string.Empty;
-                        Console.WriteLine($"[NUEVA IMAGEN RECIBIDA] De: {numeroCliente} - MediaId: {message.Image.Id} - Caption: {caption}");
 
-                        var (imageBytes, mimeType) = await DescargarMediaWhatsApp(message.Image.Id);
-                        if (imageBytes != null && imageBytes.Length > 0)
-                        {
-                            var textoConsulta = string.IsNullOrWhiteSpace(caption)
-                                ? "Por favor analiza la fotografía enviada. Identifica el material, equipo o placa técnica eléctrica, sus parámetros y recomienda el modelo o equivalente adecuado de nuestro catálogo."
-                                : caption;
+                    var profileName = contacts?
+                        .FirstOrDefault(c => string.Equals(c.WaId, numeroCliente, StringComparison.OrdinalIgnoreCase))?.Profile?.Name
+                        ?? contacts?.FirstOrDefault()?.Profile?.Name;
 
-                            var respuestaIa = await ConsultarGemini(numeroCliente, textoConsulta, dbService, securityService, imageBytes, mimeType);
-                            Console.WriteLine($"[RESPUESTA GEMINI MULTIMODAL] Para: {numeroCliente} - Respuesta: {respuestaIa}");
-
-                            await EnviarMensajeWhatsApp(numeroCliente, respuestaIa);
-                        }
-                        else
-                        {
-                            var msgFallo = "¡Hola! Recibimos tu imagen, pero tuvimos un inconveniente técnico al descargarla desde los servidores de WhatsApp. ¿Podrías reenviarla o indicarnos el código o datos de la placa para asesorarte?";
-                            await EnviarMensajeWhatsApp(numeroCliente, msgFallo);
-                        }
-                    }
-                    // Caso C: Mensaje con Documento (Excel, CSV o PDF de requerimientos de proyectos)
-                    else if (message.Type == "document" && message.Document != null && !string.IsNullOrWhiteSpace(message.Document.Id))
-                    {
-                        var filename = message.Document.Filename ?? "documento_requerimiento";
-                        var caption = message.Document.Caption ?? string.Empty;
-                        var ext = Path.GetExtension(filename).ToLowerInvariant();
-                        Console.WriteLine($"[NUEVO DOCUMENTO RECIBIDO] De: {numeroCliente} - Archivo: {filename} - Ext: {ext} - MediaId: {message.Document.Id} - Caption: {caption}");
-
-                        var (fileBytes, mimeType) = await DescargarMediaWhatsApp(message.Document.Id);
-                        if (fileBytes != null && fileBytes.Length > 0)
-                        {
-                            // Subcaso C.1: Documentos PDF (Listas de requerimientos, proformas, unifilares, datasheets)
-                            if (ext == ".pdf" || mimeType == "application/pdf")
-                            {
-                                var pdfSecurity = securityService.ValidatePdfDocument(filename, fileBytes);
-                                if (!pdfSecurity.IsSafe)
-                                {
-                                    Console.WriteLine($"[PDF RECHAZADO POR SEGURIDAD] De: {numeroCliente} - Motivo: {pdfSecurity.Reason}");
-                                    var advertenciaSeguridad = $"⚠️ No pudimos procesar el archivo PDF: {pdfSecurity.Reason}\n\nPor favor asegúrate de enviar un documento PDF válido y sin contraseñas, o compártenos el listado directamente en este chat para que la *Ing. Kely Pacalla* te atienda.";
-                                    await EnviarMensajeWhatsApp(numeroCliente, advertenciaSeguridad);
-                                }
-                                else
-                                {
-                                    var textoConsulta = string.IsNullOrWhiteSpace(caption)
-                                        ? "Por favor revisa el documento PDF adjunto con los requerimientos técnicos del proyecto. Identifica las referencias, equipos o materiales eléctricos, su compatibilidad con nuestro catálogo y deriva el requerimiento a cotización formal."
-                                        : caption;
-
-                                    var respuestaIa = await ConsultarGemini(numeroCliente, textoConsulta, dbService, securityService, fileBytes, "application/pdf", null);
-                                    Console.WriteLine($"[RESPUESTA GEMINI PDF] Para: {numeroCliente} - Respuesta: {respuestaIa}");
-
-                                    await EnviarMensajeWhatsApp(numeroCliente, respuestaIa);
-                                }
-                            }
-                            // Subcaso C.2: Hojas de Cálculo (Excel / CSV)
-                            else
-                            {
-                                // Inspección profunda de seguridad en RAM (Antivirus/Macros/XXE/Formula Injection)
-                                var docSecurity = securityService.ValidateAndExtractSpreadsheet(filename, fileBytes, mimeType);
-                                if (!docSecurity.IsSafe)
-                                {
-                                    Console.WriteLine($"[DOCUMENTO RECHAZADO POR SEGURIDAD] De: {numeroCliente} - Motivo: {docSecurity.Reason}");
-                                    var advertenciaSeguridad = $"⚠️ No pudimos procesar el archivo adjunto: {docSecurity.Reason}\n\nSi deseas cotizar un listado de materiales de un proyecto, por favor envíanoslo en un archivo de Excel estándar (.xlsx), PDF (.pdf) o compártenos el listado directamente en este chat para que la *Ing. Kely Pacalla* te ayude.";
-                                    await EnviarMensajeWhatsApp(numeroCliente, advertenciaSeguridad);
-                                }
-                                else
-                                {
-                                    var textoConsulta = string.IsNullOrWhiteSpace(caption)
-                                        ? $"Adjunto lista de requerimientos del proyecto en hoja de cálculo ({docSecurity.ExtractedRowCount} ítems leídos). Por favor revisa los materiales, confirma referencias de catálogo y deriva a cotización formal."
-                                        : caption;
-
-                                    var respuestaIa = await ConsultarGemini(numeroCliente, textoConsulta, dbService, securityService, null, null, docSecurity.ExtractedTextContent);
-                                    Console.WriteLine($"[RESPUESTA GEMINI DOCUMENTO] Para: {numeroCliente} - Respuesta: {respuestaIa}");
-
-                                    await EnviarMensajeWhatsApp(numeroCliente, respuestaIa);
-                                }
-                            }
-                        }
-                        else
-                        {
-                            var msgFallo = "¡Hola! Recibimos tu documento, pero ocurrió un inconveniente técnico al descargarlo desde los servidores de WhatsApp. ¿Podrías reenviarlo o compartirnos el listado de materiales en texto para ayudarte de inmediato?";
-                            await EnviarMensajeWhatsApp(numeroCliente, msgFallo);
-                        }
-                    }
+                    await webhookQueue.Writer.WriteAsync(new WebhookWorkItem(message, profileName));
                 }
             }
         }
@@ -258,12 +205,12 @@ app.MapPost("/api/whatsapp/webhook", async (
         logger.LogError(ex, "Error al procesar el webhook entrante de WhatsApp.");
     }
 
-    // Meta exige responder con HTTP 200 inmediatamente
+    // Meta exige responder HTTP 200 inmediatamente; la cola asíncrona procesa el mensaje en segundo plano
     return Results.Ok();
 })
 .RequireRateLimiting("webhookPolicy")
 .WithName("ReceiveWhatsAppEvent")
-.WithSummary("Recibe y procesa mensajes con IA, memoria, catálogo y ciberseguridad criptográfica");
+.WithSummary("Recibe, deduplica por wamid y encola eventos asíncronamente");
 
 // =========================================================================
 // Función: Consultar a Google Gemini con Contexto RAG, Memoria y Ciberseguridad Defensiva (Multimodal & Documentos)
@@ -381,8 +328,10 @@ async Task<string> ConsultarGemini(
             - Este es el primer mensaje del cliente. Da un saludo breve y cálido presentándote como el equipo técnico comercial de Power ElectriMK e Ing. Kely Pacalla, y atiende su requerimiento de inmediato.
             """;
 
-        // Directiva estricta de defensa contra Visual Prompt Injections (Inyecciones de prompt en imágenes)
-        var directivaSeguridadVisual = imageBytes != null && imageMimeType != "application/pdf"
+        // Directiva estricta de defensa contra Visual Prompt Injections (solo imágenes)
+        var esImagenVisual = imageBytes != null &&
+            (string.IsNullOrWhiteSpace(imageMimeType) || imageMimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase));
+        var directivaSeguridadVisual = esImagenVisual
             ? SecurityService.GetMultimodalVisualPromptPolicy()
             : string.Empty;
 
@@ -471,11 +420,15 @@ async Task<string> ConsultarGemini(
         var respuestaFinal = outputCheck.CleanText;
 
         // 6. Guardar la conversación en SQLite para persistir la memoria
+        var esAudio = !string.IsNullOrWhiteSpace(imageMimeType) &&
+            imageMimeType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase);
         var msgHistorial = imageMimeType == "application/pdf"
             ? $"[Documento PDF de proyecto adjunto] {mensajeCliente}"
-            : (imageBytes != null 
-                ? $"[Fotografía técnica adjunta] {mensajeCliente}" 
-                : (!string.IsNullOrWhiteSpace(documentContext) ? $"[Documento Excel/CSV de proyecto adjunto] {mensajeCliente}" : mensajeCliente));
+            : (esAudio
+                ? "[Nota de voz del cliente]"
+                : (imageBytes != null
+                    ? $"[Fotografía técnica adjunta] {mensajeCliente}"
+                    : (!string.IsNullOrWhiteSpace(documentContext) ? $"[Documento Excel/CSV de proyecto adjunto] {mensajeCliente}" : mensajeCliente)));
         await dbService.SaveMessageAsync(numeroCliente, "user", msgHistorial);
         await dbService.SaveMessageAsync(numeroCliente, "model", respuestaFinal);
 
@@ -561,28 +514,20 @@ async Task<(byte[]? Bytes, string? MimeType)> DescargarMediaWhatsApp(string medi
 }
 
 // =========================================================================
-// Función: Motor de respuesta para WhatsApp Cloud API
+// Función: Motor de envío genérico y plantillas para WhatsApp Cloud API
 // =========================================================================
-async Task EnviarMensajeWhatsApp(string numeroDestino, string mensajeBody)
+async Task<bool> EnviarWhatsAppPayloadAsync(object payload, string logLabel)
 {
     try
     {
         if (string.IsNullOrWhiteSpace(MetaAccessToken))
         {
             Console.WriteLine("[ERROR CRÍTICO] La variable 'META_TOKEN' no está configurada o está vacía. No se enviará el mensaje.");
-            return;
+            return false;
         }
 
         var httpClientFactory = app.Services.GetRequiredService<IHttpClientFactory>();
         var httpClient = httpClientFactory.CreateClient();
-
-        var payload = new
-        {
-            messaging_product = "whatsapp",
-            to = numeroDestino,
-            type = "text",
-            text = new { body = mensajeBody }
-        };
 
         var jsonPayload = JsonSerializer.Serialize(payload);
         using var request = new HttpRequestMessage(HttpMethod.Post, WhatsAppApiUrl);
@@ -594,21 +539,618 @@ async Task EnviarMensajeWhatsApp(string numeroDestino, string mensajeBody)
 
         if (response.IsSuccessStatusCode)
         {
-            Console.WriteLine($"[MENSAJE ENVIADO] A: {numeroDestino}");
+            Console.WriteLine($"[{logLabel} OK]");
+            return true;
+        }
+
+        Console.WriteLine($"[ERROR {logLabel}] Status: {response.StatusCode} - {responseContent}");
+        return false;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[EXCEPCIÓN HTTP {logLabel}] Error: {ex.Message}");
+        return false;
+    }
+}
+
+async Task<bool> EnviarMensajeWhatsApp(string numeroDestino, string mensajeBody)
+{
+    var payload = new
+    {
+        messaging_product = "whatsapp",
+        to = numeroDestino,
+        type = "text",
+        text = new { body = mensajeBody }
+    };
+    return await EnviarWhatsAppPayloadAsync(payload, $"MENSAJE A {numeroDestino}");
+}
+
+async Task<bool> EnviarPlantillaWhatsApp(string numeroDestino, string templateName, string languageCode, params string[] bodyParams)
+{
+    var parameters = bodyParams
+        .Select(p =>
+        {
+            var singleLine = Regex.Replace((p ?? "-").Replace("\r", " ").Replace("\n", " ").Replace("\t", " "), @"\s{2,}", " ").Trim();
+            if (string.IsNullOrEmpty(singleLine)) singleLine = "-";
+            if (singleLine.Length > 320) singleLine = singleLine[..317] + "...";
+            return new { type = "text", text = singleLine };
+        })
+        .ToArray();
+
+    var payload = new
+    {
+        messaging_product = "whatsapp",
+        to = numeroDestino,
+        type = "template",
+        template = new
+        {
+            name = templateName,
+            language = new { code = languageCode },
+            components = new object[]
+            {
+                new
+                {
+                    type = "body",
+                    parameters
+                }
+            }
+        }
+    };
+    return await EnviarWhatsAppPayloadAsync(payload, $"PLANTILLA '{templateName}' A {numeroDestino}");
+}
+
+// =========================================================================
+// Cola Asíncrona de Webhook, Traspaso a Asesora y Comandos WhatsApp
+// =========================================================================
+async Task ProcessWebhookQueueAsync(
+    DatabaseService dbService,
+    SecurityService securityService,
+    ILogger<Program> logger,
+    CancellationToken ct)
+{
+    try
+    {
+        await foreach (var item in webhookQueue.Reader.ReadAllAsync(ct))
+        {
+            try
+            {
+                await ProcessSingleMessageAsync(item, dbService, securityService);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Error procesando mensaje encolado de {From}.", item.Message.From);
+            }
+        }
+    }
+    catch (OperationCanceledException)
+    {
+        // Apagado controlado del servicio
+    }
+}
+
+async Task ProcessSingleMessageAsync(
+    WebhookWorkItem item,
+    DatabaseService dbService,
+    SecurityService securityService)
+{
+    var message = item.Message;
+    var numeroCliente = message.From;
+    if (string.IsNullOrWhiteSpace(numeroCliente)) return;
+
+    var esAsesora = !string.IsNullOrWhiteSpace(AdvisorWhatsAppNumber) &&
+                    NormalizeEcuadorPhone(numeroCliente) == AdvisorWhatsAppNumber;
+
+    // 1. Comandos rápidos de la Ing. Kely desde su WhatsApp autorizado
+    if (esAsesora && message.Type == "text" && message.Text != null)
+    {
+        var cmdText = (message.Text.Body ?? string.Empty).Trim();
+        if (cmdText.StartsWith('/'))
+        {
+            await ProcesarComandoAsesoraAsync(numeroCliente, cmdText, dbService);
+            return;
+        }
+    }
+
+    var state = await dbService.GetConversationStateAsync(numeroCliente);
+
+    // 2. Preparar contenido según tipo de mensaje (text, image, document, audio)
+    string userPreview;
+    string textoConsulta = string.Empty;
+    string textoParaHandoff = string.Empty;
+    byte[]? mediaBytes = null;
+    string? mediaMimeType = null;
+    string? documentContext = null;
+    bool isProjectDocument = false;
+    string? errorReply = null;
+
+    if (message.Type == "text" && message.Text != null)
+    {
+        textoConsulta = message.Text.Body ?? string.Empty;
+        textoParaHandoff = textoConsulta;
+        userPreview = textoConsulta;
+        Console.WriteLine($"[NUEVO MENSAJE TEXTO] De: {numeroCliente} - Texto: {textoConsulta}");
+    }
+    else if (message.Type == "image" && message.Image != null && !string.IsNullOrWhiteSpace(message.Image.Id))
+    {
+        var caption = message.Image.Caption ?? string.Empty;
+        Console.WriteLine($"[NUEVA IMAGEN RECIBIDA] De: {numeroCliente} - MediaId: {message.Image.Id} - Caption: {caption}");
+        userPreview = string.IsNullOrWhiteSpace(caption) ? "[Fotografía técnica adjunta]" : $"[Fotografía técnica adjunta] {caption}";
+        textoParaHandoff = caption;
+
+        if (state.BotActive)
+        {
+            (mediaBytes, mediaMimeType) = await DescargarMediaWhatsApp(message.Image.Id);
+            if (mediaBytes == null || mediaBytes.Length == 0)
+            {
+                errorReply = "¡Hola! Recibimos tu imagen, pero tuvimos un inconveniente técnico al descargarla desde los servidores de WhatsApp. ¿Podrías reenviarla o indicarnos el código o datos de la placa para asesorarte?";
+            }
+            else
+            {
+                textoConsulta = string.IsNullOrWhiteSpace(caption)
+                    ? "Por favor analiza la fotografía enviada. Identifica el material, equipo o placa técnica eléctrica, sus parámetros y recomienda el modelo o equivalente adecuado de nuestro catálogo."
+                    : caption;
+            }
+        }
+    }
+    else if (message.Type == "audio" && message.Audio != null && !string.IsNullOrWhiteSpace(message.Audio.Id))
+    {
+        Console.WriteLine($"[NUEVO AUDIO RECIBIDO] De: {numeroCliente} - MediaId: {message.Audio.Id}");
+        userPreview = "[Nota de voz del cliente]";
+        textoParaHandoff = "[Nota de voz enviada por el cliente]";
+
+        if (state.BotActive)
+        {
+            (mediaBytes, mediaMimeType) = await DescargarMediaWhatsApp(message.Audio.Id);
+            if (mediaBytes == null || mediaBytes.Length == 0)
+            {
+                errorReply = "¡Hola! Recibimos tu nota de voz, pero tuvimos un inconveniente técnico al descargar el audio. ¿Podrías reenviarlo o escribirnos brevemente el producto que necesitas?";
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(mediaMimeType)) mediaMimeType = "audio/ogg";
+                textoConsulta = "El cliente envió una nota de voz de WhatsApp. Escucha atentamente su requerimiento eléctrico, identifica referencias, capacidades o marcas solicitadas y respóndele de forma clara, cálida y comercial.";
+            }
+        }
+    }
+    else if (message.Type == "document" && message.Document != null && !string.IsNullOrWhiteSpace(message.Document.Id))
+    {
+        var filename = message.Document.Filename ?? "documento_requerimiento";
+        var caption = message.Document.Caption ?? string.Empty;
+        var ext = Path.GetExtension(filename).ToLowerInvariant();
+        Console.WriteLine($"[NUEVO DOCUMENTO RECIBIDO] De: {numeroCliente} - Archivo: {filename} - Ext: {ext}");
+        userPreview = $"[Documento adjunto: {filename}]" + (string.IsNullOrWhiteSpace(caption) ? "" : $" {caption}");
+        textoParaHandoff = $"Documento {filename} {caption}".Trim();
+        isProjectDocument = true;
+
+        if (state.BotActive)
+        {
+            var (fileBytes, dlMime) = await DescargarMediaWhatsApp(message.Document.Id);
+            if (fileBytes == null || fileBytes.Length == 0)
+            {
+                errorReply = "¡Hola! Recibimos tu documento, pero ocurrió un inconveniente técnico al descargarlo desde los servidores de WhatsApp. ¿Podrías reenviarlo o compartirnos el listado de materiales en texto para ayudarte de inmediato?";
+            }
+            else if (ext == ".pdf" || dlMime == "application/pdf")
+            {
+                var pdfSecurity = securityService.ValidatePdfDocument(filename, fileBytes);
+                if (!pdfSecurity.IsSafe)
+                {
+                    Console.WriteLine($"[PDF RECHAZADO POR SEGURIDAD] De: {numeroCliente} - Motivo: {pdfSecurity.Reason}");
+                    errorReply = $"⚠️ No pudimos procesar el archivo PDF: {pdfSecurity.Reason}\n\nPor favor asegúrate de enviar un documento PDF válido y sin contraseñas, o compártenos el listado directamente en este chat para que la *Ing. Kely Pacalla* te atienda.";
+                }
+                else
+                {
+                    mediaBytes = fileBytes;
+                    mediaMimeType = "application/pdf";
+                    textoConsulta = string.IsNullOrWhiteSpace(caption)
+                        ? "Por favor revisa el documento PDF adjunto con los requerimientos técnicos del proyecto. Identifica las referencias, equipos o materiales eléctricos, su compatibilidad con nuestro catálogo y deriva el requerimiento a cotización formal."
+                        : caption;
+                }
+            }
+            else
+            {
+                var docSecurity = securityService.ValidateAndExtractSpreadsheet(filename, fileBytes, dlMime);
+                if (!docSecurity.IsSafe)
+                {
+                    Console.WriteLine($"[DOCUMENTO RECHAZADO POR SEGURIDAD] De: {numeroCliente} - Motivo: {docSecurity.Reason}");
+                    errorReply = $"⚠️ No pudimos procesar el archivo adjunto: {docSecurity.Reason}\n\nSi deseas cotizar un listado de materiales de un proyecto, por favor envíanoslo en un archivo de Excel estándar (.xlsx), PDF (.pdf) o compártenos el listado directamente en este chat para que la *Ing. Kely Pacalla* te ayude.";
+                }
+                else
+                {
+                    documentContext = docSecurity.ExtractedTextContent;
+                    textoConsulta = string.IsNullOrWhiteSpace(caption)
+                        ? $"Adjunto lista de requerimientos del proyecto en hoja de cálculo ({docSecurity.ExtractedRowCount} ítems leídos). Por favor revisa los materiales, confirma referencias de catálogo y deriva a cotización formal."
+                        : caption;
+                }
+            }
+        }
+    }
+    else
+    {
+        Console.WriteLine($"[TIPO MENSAJE NO SOPORTADO] De: {numeroCliente} - Tipo: {message.Type}");
+        return;
+    }
+
+    // Sincronizar ficha CRM del contacto en SQLite
+    await dbService.UpsertContactOnIncomingMessageAsync(numeroCliente, item.ProfileName, userPreview, incrementUnread: true);
+
+    // 3. MODO HUMANO ACTIVO (BotActive == false): guardar silencio para no interrumpir a la asesora
+    if (!state.BotActive)
+    {
+        await dbService.SaveMessageAsync(numeroCliente, "user", userPreview);
+        Console.WriteLine($"[MODO HUMANO ACTIVO] Mensaje guardado sin respuesta IA para {numeroCliente}.");
+        if (!esAsesora)
+        {
+            await NotificarMensajeEnModoHumanoAsync(state, userPreview, dbService);
+        }
+        return;
+    }
+
+    // 4. Respuesta ante fallo de descarga o validación documental
+    if (errorReply != null)
+    {
+        await dbService.SaveMessageAsync(numeroCliente, "user", userPreview);
+        await dbService.SaveMessageAsync(numeroCliente, "model", errorReply);
+        await EnviarMensajeWhatsApp(numeroCliente, errorReply);
+        await dbService.UpdateContactLastMessageAsync(numeroCliente, errorReply, resetUnread: false);
+        return;
+    }
+
+    // 5. Invocar Gemini RAG + Seguridad y responder al cliente
+    var respuestaIa = await ConsultarGemini(numeroCliente, textoConsulta, dbService, securityService, mediaBytes, mediaMimeType, documentContext);
+    Console.WriteLine($"[RESPUESTA GEMINI] Para: {numeroCliente} - Respuesta: {respuestaIa}");
+    await EnviarMensajeWhatsApp(numeroCliente, respuestaIa);
+    await dbService.UpdateContactLastMessageAsync(numeroCliente, respuestaIa, resetUnread: false);
+
+    // 6. Evaluar traspaso a la Ing. Kely (pausa + resumen + alerta)
+    if (!esAsesora)
+    {
+        await EvaluarYNotificarHandoffAsync(
+            state,
+            textoParaHandoff,
+            isProjectDocument,
+            securityService.IsCustomerBlocked(numeroCliente),
+            dbService);
+    }
+}
+
+async Task ProcesarComandoAsesoraAsync(string advisorNumber, string rawCommand, DatabaseService dbService)
+{
+    var parts = rawCommand.Trim().Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+    var cmd = parts[0].ToLowerInvariant();
+
+    if (cmd is "/ayuda" or "/menu" or "/help")
+    {
+        var ayuda = """
+            *Comandos de Asesoría Power ElectriMK*
+            • */pendientes* — Ver clientes en espera o pausados.
+            • */historial <número>* — Ver últimos 10 mensajes del cliente.
+            • */r <número> <mensaje>* — Responder al cliente desde el chat oficial (pausa la IA).
+            • */pausar <número>* — Silenciar la IA para atender manualmente.
+            • */bot <número>* — Devolver la conversación a la IA.
+            """;
+        await EnviarMensajeWhatsApp(advisorNumber, ayuda);
+        return;
+    }
+
+    if (cmd == "/pendientes")
+    {
+        var leads = await dbService.GetPendingHandoffLeadsAsync(10);
+        if (leads.Count == 0)
+        {
+            await EnviarMensajeWhatsApp(advisorNumber, "No hay conversaciones pendientes de asesor humano en este momento.");
+            return;
+        }
+
+        var sb = new StringBuilder("*Clientes en gestión / cotización:*\n");
+        foreach (var l in leads)
+        {
+            var estado = l.BotActive ? "IA recopilando" : "HUMANO ACTIVO";
+            var preview = l.LastMessage.Length > 60 ? l.LastMessage[..57] + "..." : l.LastMessage;
+            sb.AppendLine($"• *{l.Name}* (`{l.CustomerNumber}`) [{estado}]");
+            sb.AppendLine($"  _{preview}_");
+        }
+        await EnviarMensajeWhatsApp(advisorNumber, sb.ToString().TrimEnd());
+        return;
+    }
+
+    if (parts.Length < 2)
+    {
+        await EnviarMensajeWhatsApp(advisorNumber, "Falta el número del cliente. Envía */ayuda* para ver ejemplos de uso.");
+        return;
+    }
+
+    var targetNumber = await dbService.ResolveCustomerNumberAsync(parts[1]);
+    if (string.IsNullOrWhiteSpace(targetNumber))
+    {
+        await EnviarMensajeWhatsApp(advisorNumber, $"No pude identificar el número '{parts[1]}'. Ejemplo: `/historial 0991234567`");
+        return;
+    }
+
+    if (cmd == "/historial")
+    {
+        var hist = await dbService.GetRecentHistoryAsync(targetNumber, limit: 10);
+        var state = await dbService.GetConversationStateAsync(targetNumber);
+        if (hist.Count == 0)
+        {
+            await EnviarMensajeWhatsApp(advisorNumber, $"No hay historial registrado para `{targetNumber}`.");
+            return;
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"*Historial con {state.Name}* (`{targetNumber}`)");
+        sb.AppendLine($"Estado: {(state.BotActive ? "IA Activa" : "Humano Activo")} | Etapa: {state.Stage}");
+        sb.AppendLine();
+        foreach (var h in hist)
+        {
+            var tag = h.Role == "user" ? "Cliente" : (h.Role == "agent" ? "Asesora" : "IA");
+            var msg = h.Message.Length > 260 ? h.Message[..257] + "..." : h.Message;
+            sb.AppendLine($"*{tag}:* {msg}");
+        }
+        await EnviarMensajeWhatsApp(advisorNumber, sb.ToString().TrimEnd());
+        return;
+    }
+
+    if (cmd is "/responder" or "/r")
+    {
+        if (parts.Length < 3 || string.IsNullOrWhiteSpace(parts[2]))
+        {
+            await EnviarMensajeWhatsApp(advisorNumber, $"Uso correcto: */r {targetNumber} tu mensaje para el cliente*");
+            return;
+        }
+
+        var mensajeParaCliente = parts[2].Trim();
+        var enviado = await EnviarMensajeWhatsApp(targetNumber, mensajeParaCliente);
+        if (enviado)
+        {
+            await dbService.SaveMessageAsync(targetNumber, "agent", mensajeParaCliente);
+            await dbService.SetConversationStateAsync(targetNumber, botActive: false, priority: "high", stage: "negotiation");
+            await dbService.UpdateContactLastMessageAsync(targetNumber, mensajeParaCliente, resetUnread: true);
+            await EnviarMensajeWhatsApp(advisorNumber, $"✅ Enviado a `{targetNumber}` en el mismo chat oficial. IA pausada para ese cliente.");
         }
         else
         {
-            Console.WriteLine($"[ERROR AL ENVIAR MENSAJE] Status: {response.StatusCode} - {responseContent}");
+            await EnviarMensajeWhatsApp(advisorNumber, $"⚠️ No se pudo entregar el mensaje a `{targetNumber}` (posible ventana de 24 h cerrada o error de Meta API).");
+        }
+        return;
+    }
+
+    if (cmd == "/pausar")
+    {
+        await dbService.SetConversationStateAsync(targetNumber, botActive: false, handoffReason: "Pausado manualmente por asesora");
+        await EnviarMensajeWhatsApp(advisorNumber, $"⏸️ IA pausada para `{targetNumber}`. Todos sus nuevos mensajes te llegarán sin intervención del bot.");
+        return;
+    }
+
+    if (cmd is "/bot" or "/activar")
+    {
+        await dbService.SetConversationStateAsync(targetNumber, botActive: true, priority: "normal", stage: "technical_advice");
+        await EnviarMensajeWhatsApp(advisorNumber, $"🤖 IA reactivada para `{targetNumber}`.");
+        return;
+    }
+
+    await EnviarMensajeWhatsApp(advisorNumber, $"Comando `{cmd}` no reconocido. Envía */ayuda* para ver los comandos disponibles.");
+}
+
+async Task EvaluarYNotificarHandoffAsync(
+    ConversationState previousState,
+    string mensajeCliente,
+    bool isProjectDocument,
+    bool triggerCircuitBreaker,
+    DatabaseService dbService)
+{
+    var numero = previousState.CustomerNumber;
+    var pauseReason = "";
+    var isImmediatePause = false;
+    var isSoftQuote = false;
+
+    if (triggerCircuitBreaker)
+    {
+        isImmediatePause = true;
+        pauseReason = "Bloqueo de seguridad / Circuit Breaker activado";
+    }
+    else if (isProjectDocument)
+    {
+        isImmediatePause = true;
+        pauseReason = "Cliente envió listado/plano de proyecto (PDF o Excel)";
+    }
+    else if (!string.IsNullOrWhiteSpace(mensajeCliente) && regexPauseHandoff.IsMatch(mensajeCliente))
+    {
+        isImmediatePause = true;
+        pauseReason = "Solicitud directa de asesor humano, crédito, volumen o reclamo";
+    }
+    else if (previousState.Stage == "quote_requested" &&
+             !string.IsNullOrWhiteSpace(mensajeCliente) &&
+             (regexFollowupData.IsMatch(mensajeCliente) || mensajeCliente.Trim().Length >= 3))
+    {
+        isImmediatePause = true;
+        pauseReason = "Cliente respondió con datos de proforma (cantidad/empresa/ciudad)";
+    }
+    else if (!string.IsNullOrWhiteSpace(mensajeCliente) && regexQuoteIntent.IsMatch(mensajeCliente))
+    {
+        isSoftQuote = true;
+        pauseReason = "Intención de cotización / proforma";
+    }
+
+    if (!isImmediatePause && !isSoftQuote)
+    {
+        return;
+    }
+
+    var cooledDown = !previousState.LastNotifiedAt.HasValue ||
+                     (DateTime.UtcNow - previousState.LastNotifiedAt.Value).TotalMinutes >= 30;
+    var upgradingToPause = isImmediatePause && previousState.BotActive;
+
+    if (isImmediatePause)
+    {
+        await dbService.SetConversationStateAsync(
+            numero,
+            botActive: false,
+            priority: "high",
+            stage: "quote_requested",
+            handoffReason: pauseReason,
+            markNotified: upgradingToPause || cooledDown);
+    }
+    else
+    {
+        await dbService.SetConversationStateAsync(
+            numero,
+            priority: "high",
+            stage: "quote_requested",
+            handoffReason: pauseReason,
+            markNotified: cooledDown);
+    }
+
+    if (!upgradingToPause && !cooledDown)
+    {
+        return;
+    }
+
+    var hist = await dbService.GetRecentHistoryAsync(numero, limit: 10);
+    var resumen = await GenerarResumenHandoffAsync(hist, mensajeCliente);
+    var updated = await dbService.GetConversationStateAsync(numero);
+    await NotificarAsesoraHandoffAsync(updated, pauseReason, resumen, isPaused: !updated.BotActive);
+}
+
+async Task NotificarMensajeEnModoHumanoAsync(
+    ConversationState state,
+    string mensajeCliente,
+    DatabaseService dbService)
+{
+    if (string.IsNullOrWhiteSpace(AdvisorWhatsAppNumber)) return;
+
+    var cooledDown = !state.LastNotifiedAt.HasValue ||
+                     (DateTime.UtcNow - state.LastNotifiedAt.Value).TotalMinutes >= 30;
+
+    if (cooledDown && !string.IsNullOrWhiteSpace(AdvisorTemplateName))
+    {
+        var link = $"{CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}";
+        var sentTpl = await EnviarPlantillaWhatsApp(
+            AdvisorWhatsAppNumber,
+            AdvisorTemplateName,
+            AdvisorTemplateLang,
+            state.Name,
+            state.CustomerNumber,
+            $"Nuevo mensaje en modo humano: {mensajeCliente}",
+            link);
+        if (sentTpl)
+        {
+            await dbService.SetConversationStateAsync(state.CustomerNumber, markNotified: true);
+            return;
+        }
+    }
+
+    var texto = $"📩 *Mensaje de cliente (IA pausada)*\n" +
+                $"Cliente: *{state.Name}* (`{state.CustomerNumber}`)\n" +
+                $"Dice: _{(mensajeCliente.Length > 300 ? mensajeCliente[..297] + "..." : mensajeCliente)}_\n" +
+                $"CRM: {CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}\n" +
+                $"Responder rápido: `/r {state.CustomerNumber} Tu respuesta aquí`";
+
+    await EnviarMensajeWhatsApp(AdvisorWhatsAppNumber, texto);
+    if (cooledDown)
+    {
+        await dbService.SetConversationStateAsync(state.CustomerNumber, markNotified: true);
+    }
+}
+
+async Task<string> GenerarResumenHandoffAsync(List<ChatRecord> historial, string ultimoMensaje)
+{
+    var fallbackItems = historial
+        .Where(h => h.Role == "user")
+        .TakeLast(3)
+        .Select(h => h.Message.Replace("\r", " ").Replace("\n", " ").Trim());
+    var fallback = string.Join(" | ", fallbackItems);
+    if (string.IsNullOrWhiteSpace(fallback)) fallback = ultimoMensaje;
+    if (fallback.Length > 260) fallback = fallback[..257] + "...";
+
+    var apiKey = Environment.GetEnvironmentVariable("GEMINI_API_KEY");
+    if (string.IsNullOrWhiteSpace(apiKey) || historial.Count == 0)
+    {
+        return fallback;
+    }
+
+    try
+    {
+        var transcript = new StringBuilder();
+        foreach (var h in historial)
+        {
+            var actor = h.Role == "user" ? "Cliente" : (h.Role == "agent" ? "Asesora" : "IA");
+            transcript.AppendLine($"{actor}: {h.Message}");
+        }
+
+        var googleAi = new GoogleAI(apiKey: apiKey);
+        var model = googleAi.GenerativeModel(model: GeminiModelId);
+        var prompt = $"""
+            Resume en UNA SOLA LÍNEA de máximo 240 caracteres, sin saltos de línea ni asteriscos, qué materiales o códigos pide el cliente, cantidad y empresa/ciudad si la indicó.
+            Conversación:
+            {transcript}
+            """;
+        var resp = await model.GenerateContent(prompt);
+        var clean = Regex.Replace((resp?.Text ?? "").Replace("\r", " ").Replace("\n", " "), @"\s{2,}", " ").Trim();
+        if (!string.IsNullOrWhiteSpace(clean))
+        {
+            return clean.Length > 260 ? clean[..257] + "..." : clean;
         }
     }
     catch (Exception ex)
     {
-        Console.WriteLine($"[EXCEPCIÓN HTTP ENVIANDO MENSAJE] Error: {ex.Message}");
+        Console.WriteLine($"[AVISO RESUMEN HANDOFF] Usando fallback: {ex.Message}");
     }
+
+    return fallback;
 }
 
-app.MapGet("/api/analytics/demanda", async (DatabaseService db) =>
+async Task NotificarAsesoraHandoffAsync(
+    ConversationState state,
+    string motivo,
+    string resumen,
+    bool isPaused)
 {
+    if (string.IsNullOrWhiteSpace(AdvisorWhatsAppNumber)) return;
+
+    var link = $"{CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}";
+    var resumenTpl = $"{motivo}. {resumen}";
+
+    if (!string.IsNullOrWhiteSpace(AdvisorTemplateName))
+    {
+        var okTpl = await EnviarPlantillaWhatsApp(
+            AdvisorWhatsAppNumber,
+            AdvisorTemplateName,
+            AdvisorTemplateLang,
+            state.Name,
+            state.CustomerNumber,
+            resumenTpl,
+            link);
+        if (okTpl) return;
+    }
+
+    var estadoTxt = isPaused ? "IA PAUSADA (esperando asesor)" : "IA recopilando datos finales";
+    var textoAlerta = $"""
+        🔔 *Traspaso a Asesoría — Power ElectriMK*
+        • *Cliente:* {state.Name} (`{state.CustomerNumber}`)
+        • *Estado:* {estadoTxt}
+        • *Motivo:* {motivo}
+        • *Resumen:* {resumen}
+        • *Ver historial en CRM:* {link}
+
+        Comandos rápidos desde aquí:
+        `/historial {state.CustomerNumber}`
+        `/r {state.CustomerNumber} Hola, le saluda la Ing. Kely Pacalla...`
+        """;
+
+    await EnviarMensajeWhatsApp(AdvisorWhatsAppNumber, textoAlerta);
+}
+
+app.MapGet("/api/analytics/demanda", async (HttpRequest req, DatabaseService db) =>
+{
+    if (!string.IsNullOrWhiteSpace(InternalApiKey))
+    {
+        var providedKey = req.Headers["X-Api-Key"].FirstOrDefault() ?? req.Query["key"].FirstOrDefault();
+        if (!string.Equals(providedKey, InternalApiKey, StringComparison.Ordinal))
+        {
+            return Results.Unauthorized();
+        }
+    }
+
     var topProducts = await db.GetTopDemandedProductsAsync(20);
     var brands = await db.GetBrandDemandSummaryAsync();
     var families = await db.GetFamilyDemandSummaryAsync();
@@ -624,11 +1166,23 @@ app.MapGet("/api/analytics/demanda", async (DatabaseService db) =>
 .WithName("GetDemandAnalytics")
 .WithSummary("Consulta métricas de demanda y rotación comercial registradas por el agente");
 
+// Iniciar consumidor en segundo plano de la cola asíncrona de webhooks WhatsApp
+_ = Task.Run(() => ProcessWebhookQueueAsync(
+    app.Services.GetRequiredService<DatabaseService>(),
+    app.Services.GetRequiredService<SecurityService>(),
+    app.Services.GetRequiredService<ILogger<Program>>(),
+    app.Lifetime.ApplicationStopping));
+
 app.Run();
 
 // =========================================================================
 // Modelos DTO (Data Transfer Objects) para WhatsApp Cloud API Webhook
 // =========================================================================
+public record WebhookWorkItem(
+    WhatsAppMessage Message,
+    string? ProfileName
+);
+
 public record WhatsAppWebhookPayload(
     [property: JsonPropertyName("object")] string? Object,
     [property: JsonPropertyName("entry")] List<WhatsAppEntry>? Entry
@@ -646,7 +1200,17 @@ public record WhatsAppChange(
 
 public record WhatsAppValue(
     [property: JsonPropertyName("messaging_product")] string? MessagingProduct,
+    [property: JsonPropertyName("contacts")] List<WhatsAppContact>? Contacts,
     [property: JsonPropertyName("messages")] List<WhatsAppMessage>? Messages
+);
+
+public record WhatsAppContact(
+    [property: JsonPropertyName("profile")] WhatsAppProfile? Profile,
+    [property: JsonPropertyName("wa_id")] string? WaId
+);
+
+public record WhatsAppProfile(
+    [property: JsonPropertyName("name")] string? Name
 );
 
 public record WhatsAppMessage(
@@ -656,6 +1220,7 @@ public record WhatsAppMessage(
     [property: JsonPropertyName("type")] string? Type,
     [property: JsonPropertyName("text")] WhatsAppText? Text,
     [property: JsonPropertyName("image")] WhatsAppImage? Image,
+    [property: JsonPropertyName("audio")] WhatsAppAudio? Audio,
     [property: JsonPropertyName("document")] WhatsAppDocument? Document
 );
 
@@ -668,6 +1233,12 @@ public record WhatsAppImage(
     [property: JsonPropertyName("mime_type")] string? MimeType,
     [property: JsonPropertyName("sha256")] string? Sha256,
     [property: JsonPropertyName("caption")] string? Caption
+);
+
+public record WhatsAppAudio(
+    [property: JsonPropertyName("id")] string? Id,
+    [property: JsonPropertyName("mime_type")] string? MimeType,
+    [property: JsonPropertyName("voice")] bool? Voice
 );
 
 public record WhatsAppDocument(
