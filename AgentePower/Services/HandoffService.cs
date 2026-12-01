@@ -20,11 +20,18 @@ public sealed class HandoffService(
         var pauseReason = "";
         var isImmediatePause = false;
         var isSoftQuote = false;
+        var isClosingSignal = false;
 
         if (triggerCircuitBreaker)
         {
             isImmediatePause = true;
             pauseReason = "Bloqueo de seguridad / Circuit Breaker activado";
+        }
+        else if (!string.IsNullOrWhiteSpace(customerMessage) && options.ClosingSignalRegex.IsMatch(customerMessage))
+        {
+            isImmediatePause = true;
+            isClosingSignal = true;
+            pauseReason = "Señal de cierre / pago u orden de compra";
         }
         else if (isProjectDocument)
         {
@@ -57,6 +64,9 @@ public sealed class HandoffService(
         var cooledDown = !previousState.LastNotifiedAt.HasValue ||
                          (DateTime.UtcNow - previousState.LastNotifiedAt.Value).TotalMinutes >= 30;
         var upgradingToPause = isImmediatePause && previousState.BotActive;
+        var targetStage = isClosingSignal || string.Equals(previousState.Stage, "negotiation", StringComparison.OrdinalIgnoreCase)
+            ? "negotiation"
+            : "quote_requested";
 
         if (isImmediatePause)
         {
@@ -64,7 +74,7 @@ public sealed class HandoffService(
                 numero,
                 botActive: false,
                 priority: "high",
-                stage: "quote_requested",
+                stage: targetStage,
                 handoffReason: pauseReason,
                 markNotified: upgradingToPause || cooledDown);
         }
@@ -73,7 +83,7 @@ public sealed class HandoffService(
             await conversationStore.SetConversationStateAsync(
                 numero,
                 priority: "high",
-                stage: "quote_requested",
+                stage: targetStage,
                 handoffReason: pauseReason,
                 markNotified: cooledDown);
         }
@@ -86,7 +96,7 @@ public sealed class HandoffService(
         var hist = await conversationStore.GetRecentHistoryAsync(numero, limit: 10);
         var resumen = BuildDeterministicSummary(hist, customerMessage);
         var updated = await conversationStore.GetConversationStateAsync(numero);
-        await NotifyAdvisorAsync(updated, pauseReason, resumen, isPaused: !updated.BotActive);
+        await NotifyAdvisorAsync(updated, pauseReason, resumen, isPaused: !updated.BotActive, isClosingSignal);
     }
 
     public async Task NotifyHumanModeMessageAsync(ConversationState state, string customerMessage)
@@ -127,7 +137,7 @@ public sealed class HandoffService(
         }
     }
 
-    private async Task NotifyAdvisorAsync(ConversationState state, string reason, string summary, bool isPaused)
+    private async Task NotifyAdvisorAsync(ConversationState state, string reason, string summary, bool isPaused, bool isClosingSignal = false)
     {
         if (string.IsNullOrWhiteSpace(options.AdvisorWhatsAppNumber)) return;
 
@@ -148,8 +158,10 @@ public sealed class HandoffService(
         }
 
         var estadoTxt = isPaused ? "IA PAUSADA (esperando asesor)" : "IA recopilando datos finales";
+        var headerIcon = isClosingSignal ? "💰 *Posible Cierre de Venta — Power ElectriMK*" : "🔔 *Traspaso a Asesoría — Power ElectriMK*";
+        var closingShortcut = isClosingSignal ? $"\n`/ganada {state.CustomerNumber}` (confirmar venta)" : string.Empty;
         var textoAlerta = $"""
-            🔔 *Traspaso a Asesoría — Power ElectriMK*
+            {headerIcon}
             • *Cliente:* {state.Name} (`{state.CustomerNumber}`)
             • *Estado:* {estadoTxt}
             • *Motivo:* {reason}
@@ -158,7 +170,7 @@ public sealed class HandoffService(
 
             Comandos rápidos desde aquí:
             `/historial {state.CustomerNumber}`
-            `/r {state.CustomerNumber} Hola, le saluda la Ing. Kely Pacalla...`
+            `/r {state.CustomerNumber} Hola, le saluda la Ing. Kely Pacalla...`{closingShortcut}
             """;
 
         await whatsAppClient.SendTextAsync(options.AdvisorWhatsAppNumber, textoAlerta);

@@ -31,6 +31,7 @@ builder.Services.AddSingleton<IAiAgentService, GeminiAiAgentService>();
 
 builder.Services.AddSingleton<QuotationApprovalService>();
 builder.Services.AddSingleton<HandoffService>();
+builder.Services.AddSingleton<BotResumeService>();
 builder.Services.AddSingleton<AdvisorCommandService>();
 builder.Services.AddSingleton<WebhookMessageProcessor>();
 builder.Services.AddSingleton<WebhookProcessingQueue>();
@@ -410,5 +411,50 @@ app.MapPost("/api/whatsapp/enviar-media", async (
 })
 .WithName("SendAdvisorMediaWhatsApp")
 .WithSummary("Envía una imagen o documento desde el CRM al WhatsApp del cliente");
+
+app.MapPost("/api/conversations/{customerNumber}/resume-bot", async (
+    HttpRequest req,
+    string customerNumber,
+    [FromBody] ResumeBotApiPayload? body,
+    BotResumeService botResumeService,
+    AgentOptions opts) =>
+{
+    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    var target = Uri.UnescapeDataString(customerNumber ?? string.Empty).Trim();
+    if (string.IsNullOrWhiteSpace(target)) return Results.BadRequest(new { success = false, error = "customerNumber inválido." });
+
+    var (replied, action, replyText) = await botResumeService.ResumeAsync(target, body?.ForceFollowup ?? false);
+    return Results.Ok(new
+    {
+        success = true,
+        replied,
+        action,
+        replyText
+    });
+})
+.WithName("ResumeBotConversation")
+.WithSummary("Reactiva el Bot Gemini con lectura de contexto reciente y respuesta opcional de seguimiento o cierre");
+
+app.MapPost("/api/conversations/{customerNumber}/close-deal", async (
+    HttpRequest req,
+    string customerNumber,
+    [FromBody] CloseDealApiPayload? body,
+    QuotationApprovalService quotationService,
+    AgentOptions opts) =>
+{
+    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    var target = !string.IsNullOrWhiteSpace(body?.QuoteNumber)
+        ? body!.QuoteNumber!.Trim()
+        : Uri.UnescapeDataString(customerNumber ?? string.Empty).Trim();
+    if (string.IsNullOrWhiteSpace(target)) return Results.BadRequest(new { success = false, error = "Identificador requerido." });
+
+    var isWon = !string.Equals(body?.Outcome, "lost", StringComparison.OrdinalIgnoreCase);
+    var res = await quotationService.CloseDealAsync(target, isWon, body?.DealValue, body?.LostReason);
+    return res.Success
+        ? Results.Ok(new { success = true, message = res.Message, dealValue = res.TotalAmount, outcome = res.DispatchStatus })
+        : Results.BadRequest(new { success = false, error = res.Message });
+})
+.WithName("CloseDealOutcome")
+.WithSummary("Registra cierre de venta (won/lost) sincronizando contacto y última proforma");
 
 app.Run();

@@ -10,6 +10,7 @@ public sealed class AdvisorCommandService(
     IConversationStore conversationStore,
     IQuotationStore quotationStore,
     QuotationApprovalService quotationService,
+    BotResumeService botResumeService,
     IWhatsAppClient whatsAppClient)
 {
     public async Task ExecuteAsync(string advisorNumber, string rawCommand)
@@ -29,10 +30,12 @@ public sealed class AdvisorCommandService(
                 • */aprobar <num>* — Aprobar proforma y enviarla al cliente.
                 • */aprobar <num> desc 10* — Aplicar % de descuento y enviar al cliente.
                 • */rechazar <num>* — Descartar borrador sin enviar al cliente.
+                • */ganada <num_o_proforma> [monto]* — Marcar venta ganada (cierra embudo).
+                • */perdida <num_o_proforma> [motivo]* — Marcar oportunidad perdida.
                 • */historial <número>* — Ver últimos 10 mensajes del cliente.
                 • */r <número> <mensaje>* — Responder al cliente desde el chat oficial (pausa la IA).
                 • */pausar <número>* — Silenciar la IA para atender manualmente.
-                • */bot <número>* — Devolver la conversación a la IA.
+                • */bot <número> [retomar]* — Devolver la conversación a la IA (con seguimiento opcional).
                 """;
             await whatsAppClient.SendTextAsync(advisorNumber, ayuda);
             return;
@@ -121,6 +124,41 @@ public sealed class AdvisorCommandService(
             return;
         }
 
+        if (cmd is "/ganada" or "/won")
+        {
+            if (tokens.Length < 2)
+            {
+                await whatsAppClient.SendTextAsync(advisorNumber, "Uso: */ganada <num_cliente_o_proforma> [monto]*");
+                return;
+            }
+
+            double? customAmount = null;
+            if (tokens.Length >= 3 &&
+                double.TryParse(tokens[2].Replace(',', '.'), NumberStyles.Any, CultureInfo.InvariantCulture, out var parsedVal) &&
+                parsedVal >= 0)
+            {
+                customAmount = parsedVal;
+            }
+
+            var res = await quotationService.CloseDealAsync(tokens[1], isWon: true, finalAmount: customAmount);
+            await whatsAppClient.SendTextAsync(advisorNumber, res.Message);
+            return;
+        }
+
+        if (cmd is "/perdida" or "/lost")
+        {
+            if (tokens.Length < 2)
+            {
+                await whatsAppClient.SendTextAsync(advisorNumber, "Uso: */perdida <num_cliente_o_proforma> [motivo]*");
+                return;
+            }
+
+            var reason = parts.Length >= 3 ? parts[2].Trim() : null;
+            var res = await quotationService.CloseDealAsync(tokens[1], isWon: false, lostReason: reason);
+            await whatsAppClient.SendTextAsync(advisorNumber, res.Message);
+            return;
+        }
+
         if (parts.Length < 2)
         {
             await whatsAppClient.SendTextAsync(advisorNumber, "Falta el número del cliente. Envía */ayuda* para ver ejemplos de uso.");
@@ -191,8 +229,18 @@ public sealed class AdvisorCommandService(
 
         if (cmd is "/bot" or "/activar")
         {
-            await conversationStore.SetConversationStateAsync(targetNumber, botActive: true, priority: "normal", stage: "technical_advice");
-            await whatsAppClient.SendTextAsync(advisorNumber, $"🤖 IA reactivada para `{targetNumber}`.");
+            var forceFollowup = parts.Length >= 3 &&
+                                (parts[2].Contains("retomar", StringComparison.OrdinalIgnoreCase) ||
+                                 parts[2].Contains("continuar", StringComparison.OrdinalIgnoreCase) ||
+                                 parts[2].Contains("seguimiento", StringComparison.OrdinalIgnoreCase));
+
+            var (replied, action, _) = await botResumeService.ResumeAsync(targetNumber, forceFollowup);
+            var statusNote = replied
+                ? (action == "closed"
+                    ? " La IA leyó el historial y envió un cierre cordial al cliente."
+                    : " La IA leyó los últimos mensajes y respondió para continuar la venta.")
+                : " La IA quedó en espera con los últimos 12 mensajes y contexto CRM cargados.";
+            await whatsAppClient.SendTextAsync(advisorNumber, $"🤖 IA reactivada para `{targetNumber}`.{statusNote}");
             return;
         }
 

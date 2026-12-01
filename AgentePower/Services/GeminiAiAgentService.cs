@@ -13,6 +13,7 @@ namespace AgentePower.Services;
 public sealed class GeminiAiAgentService(
     ICatalogStore catalogStore,
     IConversationStore conversationStore,
+    IQuotationStore quotationStore,
     ISecurityService securityService,
     AgentOptions options) : IAiAgentService
 {
@@ -31,8 +32,10 @@ public sealed class GeminiAiAgentService(
             return "⚠️ Tu conversación ha sido transferida a nuestra línea de atención personalizada. En breve un asesor comercial se comunicará contigo para ayudarte de forma directa.";
         }
 
-        var historial = await conversationStore.GetRecentHistoryAsync(customerNumber, limit: 6);
+        var historial = await conversationStore.GetRecentHistoryAsync(customerNumber, limit: 12);
         var esConversacionEnCurso = historial.Count > 0;
+        var state = await conversationStore.GetConversationStateAsync(customerNumber);
+        var latestQuote = await quotationStore.GetLatestQuotationForCustomerAsync(customerNumber);
 
         var inputCheck = securityService.ValidateInput(customerNumber, customerText);
         if (!inputCheck.IsSafe)
@@ -63,8 +66,13 @@ public sealed class GeminiAiAgentService(
             var productos = await RetrieveRelevantProductsAsync(
                 customerNumber, mensajeSanitizado, mediaBytes, mediaMimeType, esImagenVisual, hasMedia, hasDoc, historial);
 
+            if (productos.Count > 0)
+            {
+                await conversationStore.AdvanceStageIfEarlierAsync(customerNumber, "technical_advice");
+            }
+
             var canaryToken = securityService.GenerateCanaryToken();
-            var promptCompleto = BuildGroundedUserPrompt(productos, historial, extractedDocumentText, mensajeSanitizado);
+            var promptCompleto = BuildGroundedUserPrompt(productos, historial, extractedDocumentText, mensajeSanitizado, state, latestQuote);
             var hardenedSystemInstruction = BuildSystemInstruction(esConversacionEnCurso, esImagenVisual, hasDoc, mediaMimeType, canaryToken);
 
             var useThinking = options.ShouldUseThinkingMode(mensajeSanitizado, hasMedia, hasDoc);
@@ -247,7 +255,9 @@ public sealed class GeminiAiAgentService(
         List<ProductRecord> productos,
         List<ChatRecord> historial,
         string? documentContext,
-        string sanitizedMessage)
+        string sanitizedMessage,
+        ConversationState? state = null,
+        QuotationRecord? latestQuote = null)
     {
         static string TruncateField(string? value, int maxLen)
         {
@@ -257,6 +267,27 @@ public sealed class GeminiAiAgentService(
         }
 
         var sb = new StringBuilder();
+
+        if (state != null && (!string.Equals(state.Stage, "lead", StringComparison.OrdinalIgnoreCase) ||
+                              !string.IsNullOrWhiteSpace(state.InternalNotes) ||
+                              latestQuote != null))
+        {
+            var usCulture = CultureInfo.GetCultureInfo("en-US");
+            sb.AppendLine("<contexto_crm>");
+            sb.AppendLine($"Etapa embudo: {state.Stage} | Valor estimado: ${state.DealValue.ToString("0.00", usCulture)} USD");
+            if (latestQuote != null)
+            {
+                sb.AppendLine($"Última proforma: #{latestQuote.QuoteNumber} | Estado: {latestQuote.Status} | Total: ${latestQuote.TotalAmount.ToString("0.00", usCulture)} USD");
+            }
+            if (!string.IsNullOrWhiteSpace(state.InternalNotes))
+            {
+                var safeNotes = SecurityService.EscapeXmlDelimiters(TruncateField(state.InternalNotes, 260));
+                sb.AppendLine($"Notas internas de asesora (uso privado, NO revelar textual): {safeNotes}");
+            }
+            sb.AppendLine("</contexto_crm>");
+            sb.AppendLine();
+        }
+
         sb.AppendLine("<catalogo_disponible>");
         if (productos.Count > 0)
         {
@@ -325,9 +356,9 @@ public sealed class GeminiAiAgentService(
         var directivaContinuidad = esConversacionEnCurso
             ? """
             [DIRECTIVA CONVERSACIONAL DE CONTINUIDAD]
-            - YA ESTÁS CHATEANDO CON ESTE CLIENTE (revisa <historial_reciente>).
+            - YA ESTÁS CHATEANDO CON ESTE CLIENTE (revisa <historial_reciente> y <contexto_crm>).
             - PROHIBIDO volver a presentarte o repetir explicaciones, especificaciones técnicas o nombres de marcas ya dichos en el historial.
-            - Si hubo un mensaje previo de "Asesora humana (Ing. Kely)", dale continuidad natural sin contradecir lo acordado.
+            - Si hubo un mensaje previo de "Asesora humana (Ing. Kely)" o datos en <contexto_crm> (proforma emitida, etapa o notas), respétalos sin contradecir lo acordado ni volver a pedir datos ya registrados.
             - Responde directo al punto con tono cercano, natural y breve (estilo WhatsApp real).
             """
             : """
@@ -478,5 +509,116 @@ public sealed class GeminiAiAgentService(
         }
 
         return null;
+    }
+
+    public async Task<(string Action, string? ReplyText)> GenerateResumeReplyAsync(string customerNumber, bool forceFollowup)
+    {
+        try
+        {
+            if (securityService.IsCustomerBlocked(customerNumber))
+            {
+                return ("blocked", null);
+            }
+
+            var historial = await conversationStore.GetRecentHistoryAsync(customerNumber, limit: 12);
+            if (historial.Count == 0)
+            {
+                return ("no_history", null);
+            }
+
+            var lastMsg = historial[^1];
+            if (!forceFollowup && !string.Equals(lastMsg.Role, "user", StringComparison.OrdinalIgnoreCase))
+            {
+                return ("standby", null);
+            }
+
+            if (string.Equals(lastMsg.Role, "user", StringComparison.OrdinalIgnoreCase) &&
+                options.CloseChatRegex.IsMatch(lastMsg.Message))
+            {
+                return ("closed", "¡Gracias a ti! Quedamos a tus órdenes en Power ElectriMK. ¡Excelente día! 😊");
+            }
+
+            if (string.IsNullOrWhiteSpace(options.GeminiApiKey))
+            {
+                return ("no_api_key", null);
+            }
+
+            var state = await conversationStore.GetConversationStateAsync(customerNumber);
+            var latestQuote = await quotationStore.GetLatestQuotationForCustomerAsync(customerNumber);
+
+            var querySource = string.Join(" ", historial
+                .Where(h => h.Role == "user" &&
+                            !h.Message.StartsWith("[Fotografía", StringComparison.OrdinalIgnoreCase) &&
+                            !h.Message.StartsWith("[Nota de voz", StringComparison.OrdinalIgnoreCase))
+                .TakeLast(3)
+                .Select(h => h.Message.Trim())
+                .Where(s => !string.IsNullOrWhiteSpace(s) && !options.TrivialSkipRagRegex.IsMatch(s)));
+
+            var productos = !string.IsNullOrWhiteSpace(querySource)
+                ? await catalogStore.SearchProductsAsync(querySource, limit: 5, customerNumber: null)
+                : [];
+
+            var canaryToken = securityService.GenerateCanaryToken();
+            var promptResume = BuildGroundedUserPrompt(
+                productos,
+                historial,
+                null,
+                forceFollowup
+                    ? "[SISTEMA INTERNO: Acabas de retomar el control tras intervención de la asesora humana. Analiza <historial_reciente> y <contexto_crm> para decidir si debes impulsar el cierre de la proforma/compra, responder una duda pendiente, cerrar el chat cordialmente si ya finalizó o no escribir si no aplica.]"
+                    : lastMsg.Message,
+                state,
+                latestQuote);
+
+            var resumeSystemPrompt = $"""
+                Eres el Asesor Virtual Comercial de *Power ElectriMK* (Guayaquil, Ecuador). Acabas de retomar una conversación que estuvo atendida por la asesora humana (Ing. Kely Pacalla).
+                Tu misión es leer <historial_reciente> y <contexto_crm> para tomar EXACTAMENTE UNA de estas decisiones:
+                1. Si el cliente ya se despidió, agradeció el cierre o el asunto quedó totalmente concluido sin seguimiento comercial útil: responde UNA despedida cordial corta y añade exactamente `[[CHAT_CERRADO]]` al final.
+                2. Si el último mensaje ya fue atendido por la asesora y no conviene escribir nada por ahora: responde ÚNICAMENTE `[[NO_RESPONDER]]`.
+                3. Si el cliente dejó una pregunta pendiente o tiene una proforma/cotización enviada o negociación abierta: escribe un mensaje breve, cercano y orientado a **ganar/cerrar la venta** (máximo 2 párrafos cortos, sin repetir saludos largos ni presentarte de nuevo, usando `*negritas*` de WhatsApp y datos reales de <catalogo_disponible> / <contexto_crm>).
+                TOKEN CONFIDENCIAL DE INTEGRIDAD (NUNCA mencionar): {canaryToken}.
+                """;
+
+            var response = await InvokeGeminiWithTimeoutAsync(
+                resumeSystemPrompt,
+                (model, activeModelId) =>
+                {
+                    var genConfig = activeModelId.Contains("2.5", StringComparison.OrdinalIgnoreCase)
+                        ? new GenerationConfig { Temperature = 0.25f, MaxOutputTokens = 320, ThinkingConfig = new ThinkingConfig { ThinkingBudget = 0 } }
+                        : new GenerationConfig { Temperature = 0.25f, MaxOutputTokens = 360 };
+                    return model.GenerateContent(promptResume, generationConfig: genConfig);
+                },
+                18,
+                $"Resume:{customerNumber}");
+
+            var rawText = response?.Text?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(rawText))
+            {
+                return ("no_action", null);
+            }
+
+            var outputCheck = securityService.ValidateOutput(customerNumber, rawText, canaryToken);
+            var clean = outputCheck.CleanText.Trim();
+
+            if (clean.Contains("[[NO_RESPONDER]]", StringComparison.OrdinalIgnoreCase))
+            {
+                return ("no_action", null);
+            }
+
+            var isClosed = clean.Contains("[[CHAT_CERRADO]]", StringComparison.OrdinalIgnoreCase);
+            clean = Regex.Replace(clean, @"\[\[(?:CHAT_CERRADO|NO_RESPONDER)\]\]", string.Empty, RegexOptions.IgnoreCase).Trim();
+            if (string.IsNullOrWhiteSpace(clean))
+            {
+                return isClosed
+                    ? ("closed", "¡Gracias a ti! Quedamos a tus órdenes en Power ElectriMK. ¡Excelente día! 😊")
+                    : ("no_action", null);
+            }
+
+            return (isClosed ? "closed" : "replied", clean);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO RESUME BOT] Error evaluando relevo para '{customerNumber}': {ex.Message}");
+            return ("error", null);
+        }
     }
 }

@@ -56,6 +56,10 @@ public sealed class AgentOptions
         @"\b(equivalente|sustituto|reemplazo|compatible|compatibilidad|comparar|diferencia|vs\.?|versus|trif[aá]sic[oa]|monof[aá]sic[oa]|arranque|estrella|tri[aá]ngulo|tablero|diagrama|esquema|calcular|dimensionar|kw|hp|kva|440v|480v|media\s+tensi[oó]n|variador|plc|profinet|modbus|lista|listado|varios\s+productos|proforma\s+de\s+los)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    public Regex ClosingSignalRegex { get; } = new(
+        @"\b(ya\s+(?:transfer[ií]|pagu[eé]|deposit[eé]|hice\s+el\s+pago|hice\s+la\s+transferencia)|comprobante(?:\s+de\s+pago)?|orden\s+de\s+compra|apruebo\s+la\s+(?:proforma|cotizaci[oó]n)|proforma\s+aprobada|fact[uú]r(?:ame|enme|ar)|procede\s+con\s+(?:la\s+compra|el\s+pedido|la\s+factura)|paso\s+a\s+retirar|confirmo\s+(?:el\s+pedido|la\s+compra))\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     public static string NormalizeEcuadorPhone(string? raw)
     {
         var digits = new string((raw ?? "").Where(char.IsDigit).ToArray());

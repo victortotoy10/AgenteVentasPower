@@ -225,6 +225,69 @@ public sealed class QuotationApprovalService(
         return new QuotationActionResult(true, $"🗑️ Borrador *#{q.QuoteNumber}* descartado (no enviado al cliente). Puedes responder o emitir una nueva desde el CRM para `{q.CustomerNumber}`.");
     }
 
+    public async Task<QuotationActionResult> CloseDealAsync(
+        string customerOrQuote,
+        bool isWon,
+        double? finalAmount = null,
+        string? lostReason = null)
+    {
+        var raw = (customerOrQuote ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return new QuotationActionResult(false, "❌ Indica el número del cliente o número de proforma.");
+        }
+
+        var digitsOrCode = new string(raw.Where(char.IsLetterOrDigit).ToArray());
+        var explicitQuote = !string.IsNullOrWhiteSpace(digitsOrCode)
+            ? await quotationStore.GetQuotationByNumberAsync(digitsOrCode)
+            : null;
+
+        string? targetNumber = explicitQuote?.CustomerNumber
+            ?? await conversationStore.ResolveCustomerNumberAsync(raw);
+
+        if (string.IsNullOrWhiteSpace(targetNumber))
+        {
+            return new QuotationActionResult(false, $"❌ No encontré el cliente o proforma `{raw}`.");
+        }
+
+        var state = await conversationStore.GetConversationStateAsync(targetNumber);
+        var targetQuote = explicitQuote ?? await quotationStore.GetLatestQuotationForCustomerAsync(targetNumber);
+
+        var effectiveAmount = finalAmount.HasValue && finalAmount.Value >= 0
+            ? finalAmount.Value
+            : (targetQuote != null && targetQuote.TotalAmount > 0 ? targetQuote.TotalAmount : state.DealValue);
+
+        var outcomeStatus = isWon ? "won" : "lost";
+        if (targetQuote != null &&
+            (explicitQuote != null ||
+             string.Equals(targetQuote.Status, "pending_approval", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(targetQuote.Status, "sent", StringComparison.OrdinalIgnoreCase)))
+        {
+            await quotationStore.UpdateQuotationOutcomeAsync(
+                targetQuote.Id,
+                outcomeStatus,
+                effectiveAmount > 0 ? effectiveAmount : null,
+                isWon ? null : lostReason);
+        }
+
+        await conversationStore.UpdateContactOutcomeAsync(
+            targetNumber,
+            outcomeStatus,
+            effectiveAmount > 0 ? effectiveAmount : null,
+            isWon ? null : lostReason);
+        await conversationStore.SetConversationStateAsync(targetNumber, botActive: false, priority: "normal");
+
+        var quoteLabel = targetQuote != null && !string.IsNullOrWhiteSpace(targetQuote.QuoteNumber)
+            ? $" (Proforma #{targetQuote.QuoteNumber})"
+            : string.Empty;
+
+        var message = isWon
+            ? $"🏆 *Venta Ganada* registrada para *{state.Name}* (`{targetNumber}`){quoteLabel} por *${effectiveAmount:0.00} USD*."
+            : $"📌 Oportunidad marcada como *Perdida* para *{state.Name}* (`{targetNumber}`){quoteLabel}{(string.IsNullOrWhiteSpace(lostReason) ? "" : $" — Motivo: _{lostReason.Trim()}_")}.";
+
+        return new QuotationActionResult(true, message, effectiveAmount, outcomeStatus);
+    }
+
     public async Task<ProformaResult> CreateAndRenderAsync(ProformaRequest req)
     {
         var totals = proformaService.CalculateTotals(req.Items, req.DiscountPercent, req.DiscountFixed, req.IncludeIva);

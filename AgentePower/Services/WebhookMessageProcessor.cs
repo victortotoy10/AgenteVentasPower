@@ -199,6 +199,17 @@ public sealed class WebhookMessageProcessor(
         // Sincronizar ficha CRM del contacto en SQLite (reinicia flag de inactividad)
         await conversationStore.UpsertContactOnIncomingMessageAsync(numeroCliente, item.ProfileName, userPreview, incrementUnread: true);
 
+        // Si un cliente previamente ganado o perdido vuelve con un requerimiento nuevo bajo Bot activo, abrir nueva oportunidad sin borrar proformas previas
+        if (state.BotActive &&
+            !esAsesora &&
+            (string.Equals(state.Stage, "won", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(state.Stage, "lost", StringComparison.OrdinalIgnoreCase)) &&
+            !(message.Type == "text" && options.CloseChatRegex.IsMatch(textoConsulta)))
+        {
+            await conversationStore.UpdateContactOutcomeAsync(numeroCliente, "lead", dealValue: 0, lostReason: null);
+            state = state with { Stage = "lead", DealValue = 0, LostReason = null };
+        }
+
         // 3. MODO HUMANO ACTIVO (BotActive == false): guardar silencio para no interrumpir a la asesora
         if (!state.BotActive)
         {

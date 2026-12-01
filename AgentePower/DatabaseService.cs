@@ -36,7 +36,9 @@ public record ConversationState(
     string Name,
     string? InternalNotes,
     string? HandoffReason,
-    DateTime? LastNotifiedAt
+    DateTime? LastNotifiedAt,
+    double DealValue = 0.0,
+    string? LostReason = null
 );
 
 public record PendingLeadInfo(
@@ -263,7 +265,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             "ALTER TABLE ChatHistory ADD COLUMN MediaType TEXT;",
             "ALTER TABLE ProductsCatalog ADD COLUMN SubstituteCode TEXT;",
             "ALTER TABLE ProductsCatalog ADD COLUMN PriceUpdatedAt DATETIME;",
-            "ALTER TABLE ProductSearchAnalytics ADD COLUMN CustomerUuid TEXT;"
+            "ALTER TABLE ProductSearchAnalytics ADD COLUMN CustomerUuid TEXT;",
+            "ALTER TABLE Contacts ADD COLUMN LostReason TEXT;",
+            "ALTER TABLE Contacts ADD COLUMN ClosedAt DATETIME;"
         })
         {
             try
@@ -312,7 +316,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             "ALTER TABLE Quotations ADD COLUMN PdfPath TEXT;",
             "ALTER TABLE Quotations ADD COLUMN ClientRuc TEXT;",
             "ALTER TABLE Quotations ADD COLUMN ClientCity TEXT;",
-            "ALTER TABLE Quotations ADD COLUMN ClientAddress TEXT;"
+            "ALTER TABLE Quotations ADD COLUMN ClientAddress TEXT;",
+            "ALTER TABLE Quotations ADD COLUMN ClosedAt DATETIME;",
+            "ALTER TABLE Quotations ADD COLUMN LostReason TEXT;"
         })
         {
             try
@@ -993,7 +999,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     COALESCE(c.Name, @DefaultName),
                     s.InternalNotes,
                     s.HandoffReason,
-                    s.LastNotifiedAt
+                    s.LastNotifiedAt,
+                    COALESCE(c.DealValue, 0.0),
+                    c.LostReason
                 FROM (SELECT @CustomerNumber AS Num) base
                 LEFT JOIN Contacts c ON c.CustomerNumber = base.Num
                 LEFT JOIN ConversationSettings s ON s.CustomerNumber = base.Num
@@ -1022,7 +1030,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     Name: reader.GetString(3),
                     InternalNotes: reader.IsDBNull(4) ? null : reader.GetString(4),
                     HandoffReason: reader.IsDBNull(5) ? null : reader.GetString(5),
-                    LastNotifiedAt: lastNotified
+                    LastNotifiedAt: lastNotified,
+                    DealValue: reader.GetDouble(7),
+                    LostReason: reader.IsDBNull(8) ? null : reader.GetString(8)
                 );
             }
         }
@@ -1846,6 +1856,175 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         catch (Exception ex)
         {
             Console.WriteLine($"[AVISO DEAL VALUE] No se pudo actualizar DealValue para '{customerNumber}': {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Obtiene la proforma más reciente de un cliente (sin importar estado).
+    /// </summary>
+    public async Task<QuotationRecord?> GetLatestQuotationForCustomerAsync(string customerNumber)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT
+                    Id,
+                    COALESCE(QuoteNumber, ''),
+                    CustomerNumber,
+                    COALESCE(CustomerName, CustomerNumber),
+                    COALESCE(Status, 'draft'),
+                    COALESCE(ItemsJson, '[]'),
+                    COALESCE(Subtotal, 0),
+                    COALESCE(Discount, 0),
+                    COALESCE(IvaAmount, 0),
+                    TotalAmount,
+                    COALESCE(PaymentTerms, 'CONTADO'),
+                    COALESCE(DeliveryNote, ''),
+                    COALESCE(AdvisorName, 'Ing. Kely Pacalla'),
+                    COALESCE(ClientRuc, 'N/A'),
+                    COALESCE(ClientCity, 'GUAYAQUIL'),
+                    COALESCE(ClientAddress, 'N/A'),
+                    COALESCE(CreatedAt, '')
+                FROM Quotations
+                WHERE CustomerNumber = @Num
+                ORDER BY Id DESC
+                LIMIT 1;
+            """;
+            cmd.Parameters.AddWithValue("@Num", customerNumber.Trim());
+            await using var reader = await cmd.ExecuteReaderAsync();
+            if (await reader.ReadAsync())
+            {
+                return new QuotationRecord(
+                    Id: reader.GetInt32(0),
+                    QuoteNumber: reader.GetString(1),
+                    CustomerNumber: reader.GetString(2),
+                    CustomerName: reader.GetString(3),
+                    Status: reader.GetString(4),
+                    ItemsJson: reader.GetString(5),
+                    Subtotal: reader.GetDouble(6),
+                    Discount: reader.GetDouble(7),
+                    IvaAmount: reader.GetDouble(8),
+                    TotalAmount: reader.GetDouble(9),
+                    PaymentTerms: reader.GetString(10),
+                    DeliveryNote: reader.GetString(11),
+                    AdvisorName: reader.GetString(12),
+                    ClientRuc: reader.GetString(13),
+                    ClientCity: reader.GetString(14),
+                    ClientAddress: reader.GetString(15),
+                    CreatedAt: reader.GetString(16)
+                );
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR LATEST QUOTATION] {ex.Message}");
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Actualiza el resultado final de una proforma (won/lost), fecha de cierre, monto y motivo opcional.
+    /// </summary>
+    public async Task UpdateQuotationOutcomeAsync(int quotationId, string newStatus, double? totalAmount = null, string? lostReason = null)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                UPDATE Quotations
+                SET Status = @Status,
+                    TotalAmount = COALESCE(@TotalAmount, TotalAmount),
+                    LostReason = CASE WHEN @Status = 'lost' THEN COALESCE(@LostReason, LostReason) ELSE NULL END,
+                    ClosedAt = CURRENT_TIMESTAMP
+                WHERE Id = @Id;
+            """;
+            cmd.Parameters.AddWithValue("@Id", quotationId);
+            cmd.Parameters.AddWithValue("@Status", newStatus);
+            cmd.Parameters.AddWithValue("@TotalAmount", totalAmount.HasValue ? totalAmount.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@LostReason", string.IsNullOrWhiteSpace(lostReason) ? DBNull.Value : lostReason.Trim());
+            await cmd.ExecuteNonQueryAsync();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR QUOTATION OUTCOME] {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Actualiza etapa, monto y cierre (ClosedAt / LostReason) de un contacto en el embudo.
+    /// </summary>
+    public async Task UpdateContactOutcomeAsync(string customerNumber, string stage, double? dealValue = null, string? lostReason = null)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            var isClosed = stage == "won" || stage == "lost";
+            cmd.CommandText = $"""
+                UPDATE Contacts
+                SET Stage = @Stage,
+                    DealValue = COALESCE(@DealValue, DealValue),
+                    LostReason = {(stage == "lost" ? "COALESCE(@LostReason, LostReason)" : "NULL")},
+                    ClosedAt = {(isClosed ? "CURRENT_TIMESTAMP" : "NULL")}
+                WHERE CustomerNumber = @Num;
+            """;
+            cmd.Parameters.AddWithValue("@Num", customerNumber);
+            cmd.Parameters.AddWithValue("@Stage", stage);
+            cmd.Parameters.AddWithValue("@DealValue", dealValue.HasValue ? dealValue.Value : DBNull.Value);
+            if (stage == "lost")
+            {
+                cmd.Parameters.AddWithValue("@LostReason", string.IsNullOrWhiteSpace(lostReason) ? DBNull.Value : lostReason.Trim());
+            }
+            await cmd.ExecuteNonQueryAsync();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR CONTACT OUTCOME] {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Avanza progresivamente la etapa abierta del cliente (lead -> technical_advice -> quote_requested -> negotiation) sin retroceder ni tocar won/lost.
+    /// </summary>
+    public async Task AdvanceStageIfEarlierAsync(string customerNumber, string targetStage)
+    {
+        static int StageRank(string s) => s switch
+        {
+            "lead" => 0,
+            "technical_advice" => 1,
+            "quote_requested" => 2,
+            "negotiation" => 3,
+            _ => -1
+        };
+
+        var targetRank = StageRank(targetStage);
+        if (targetRank <= 0) return;
+
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var getCmd = connection.CreateCommand();
+            getCmd.CommandText = "SELECT COALESCE(Stage, 'lead') FROM Contacts WHERE CustomerNumber = @Num LIMIT 1;";
+            getCmd.Parameters.AddWithValue("@Num", customerNumber);
+            var currentObj = await getCmd.ExecuteScalarAsync();
+            if (currentObj == null || currentObj == DBNull.Value) return;
+
+            var currentStage = currentObj.ToString() ?? "lead";
+            var currentRank = StageRank(currentStage);
+            if (currentRank < 0 || currentRank >= targetRank) return;
+
+            await using var updCmd = connection.CreateCommand();
+            updCmd.CommandText = "UPDATE Contacts SET Stage = @Target WHERE CustomerNumber = @Num;";
+            updCmd.Parameters.AddWithValue("@Target", targetStage);
+            updCmd.Parameters.AddWithValue("@Num", customerNumber);
+            await updCmd.ExecuteNonQueryAsync();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO ADVANCE STAGE] {ex.Message}");
         }
     }
 }

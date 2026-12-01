@@ -88,6 +88,17 @@ public record QuotationApprovalApiPayload(
     [property: JsonPropertyName("deliveryNote")] string? DeliveryNote
 );
 
+public record ResumeBotApiPayload(
+    [property: JsonPropertyName("forceFollowup")] bool ForceFollowup = false
+);
+
+public record CloseDealApiPayload(
+    [property: JsonPropertyName("outcome")] string? Outcome,
+    [property: JsonPropertyName("dealValue")] double? DealValue,
+    [property: JsonPropertyName("lostReason")] string? LostReason,
+    [property: JsonPropertyName("quoteNumber")] string? QuoteNumber
+);
+
 public record ProformaApiItem(
     [property: JsonPropertyName("code")] string? Code,
     [property: JsonPropertyName("name")] string? Name,

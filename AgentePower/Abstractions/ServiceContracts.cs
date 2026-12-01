@@ -22,6 +22,8 @@ public interface IConversationStore
     Task UpsertContactOnIncomingMessageAsync(string customerNumber, string? profileName, string messagePreview, bool incrementUnread = true);
     Task UpdateContactLastMessageAsync(string customerNumber, string messagePreview, bool resetUnread = false);
     Task UpdateContactDealValueAsync(string customerNumber, double totalAmount);
+    Task UpdateContactOutcomeAsync(string customerNumber, string stage, double? dealValue = null, string? lostReason = null);
+    Task AdvanceStageIfEarlierAsync(string customerNumber, string targetStage);
     Task<ConversationState> GetConversationStateAsync(string customerNumber);
     Task SetConversationStateAsync(
         string customerNumber,
@@ -59,6 +61,7 @@ public interface IQuotationStore
         string? customQuoteNumber = null);
 
     Task<QuotationRecord?> GetQuotationByNumberAsync(string quoteNumber);
+    Task<QuotationRecord?> GetLatestQuotationForCustomerAsync(string customerNumber);
     Task<List<QuotationRecord>> GetPendingApprovalQuotationsAsync(string? customerNumber = null, int limit = 20);
     Task<bool> TryTransitionQuotationStatusAsync(
         string quoteNumber,
@@ -70,6 +73,7 @@ public interface IQuotationStore
         double? totalAmount = null,
         string? advisorName = null,
         string? deliveryNote = null);
+    Task UpdateQuotationOutcomeAsync(int quotationId, string newStatus, double? totalAmount = null, string? lostReason = null);
 }
 
 public interface IWhatsAppClient
@@ -101,6 +105,8 @@ public interface IAiAgentService
         string? extractedDocumentText = null,
         string? savedMediaUrl = null,
         string? savedMediaType = null);
+
+    Task<(string Action, string? ReplyText)> GenerateResumeReplyAsync(string customerNumber, bool forceFollowup);
 }
 
 public interface ISecurityService
