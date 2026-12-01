@@ -1,0 +1,181 @@
+using System.Text.RegularExpressions;
+
+namespace AgentePower.Services;
+
+/// <summary>
+/// Evalúa disparadores de traspaso a asesor humano (Ing. Kely Pacalla) y envía alertas con cooldown de 30 minutos.
+/// </summary>
+public sealed class HandoffService(
+    IConversationStore conversationStore,
+    IWhatsAppClient whatsAppClient,
+    AgentOptions options)
+{
+    public async Task EvaluateAndNotifyAsync(
+        ConversationState previousState,
+        string customerMessage,
+        bool isProjectDocument,
+        bool triggerCircuitBreaker)
+    {
+        var numero = previousState.CustomerNumber;
+        var pauseReason = "";
+        var isImmediatePause = false;
+        var isSoftQuote = false;
+
+        if (triggerCircuitBreaker)
+        {
+            isImmediatePause = true;
+            pauseReason = "Bloqueo de seguridad / Circuit Breaker activado";
+        }
+        else if (isProjectDocument)
+        {
+            isImmediatePause = true;
+            pauseReason = "Cliente envió listado/plano de proyecto (PDF o Excel)";
+        }
+        else if (!string.IsNullOrWhiteSpace(customerMessage) && options.PauseHandoffRegex.IsMatch(customerMessage))
+        {
+            isImmediatePause = true;
+            pauseReason = "Solicitud directa de asesor humano, crédito, volumen o reclamo";
+        }
+        else if (previousState.Stage == "quote_requested" &&
+                 !string.IsNullOrWhiteSpace(customerMessage) &&
+                 options.FollowupDataRegex.IsMatch(customerMessage))
+        {
+            isImmediatePause = true;
+            pauseReason = "Cliente respondió con datos de proforma (cantidad/empresa/ciudad)";
+        }
+        else if (!string.IsNullOrWhiteSpace(customerMessage) && options.QuoteIntentRegex.IsMatch(customerMessage))
+        {
+            isSoftQuote = true;
+            pauseReason = "Intención de cotización / proforma";
+        }
+
+        if (!isImmediatePause && !isSoftQuote)
+        {
+            return;
+        }
+
+        var cooledDown = !previousState.LastNotifiedAt.HasValue ||
+                         (DateTime.UtcNow - previousState.LastNotifiedAt.Value).TotalMinutes >= 30;
+        var upgradingToPause = isImmediatePause && previousState.BotActive;
+
+        if (isImmediatePause)
+        {
+            await conversationStore.SetConversationStateAsync(
+                numero,
+                botActive: false,
+                priority: "high",
+                stage: "quote_requested",
+                handoffReason: pauseReason,
+                markNotified: upgradingToPause || cooledDown);
+        }
+        else
+        {
+            await conversationStore.SetConversationStateAsync(
+                numero,
+                priority: "high",
+                stage: "quote_requested",
+                handoffReason: pauseReason,
+                markNotified: cooledDown);
+        }
+
+        if (!upgradingToPause && !cooledDown)
+        {
+            return;
+        }
+
+        var hist = await conversationStore.GetRecentHistoryAsync(numero, limit: 10);
+        var resumen = BuildDeterministicSummary(hist, customerMessage);
+        var updated = await conversationStore.GetConversationStateAsync(numero);
+        await NotifyAdvisorAsync(updated, pauseReason, resumen, isPaused: !updated.BotActive);
+    }
+
+    public async Task NotifyHumanModeMessageAsync(ConversationState state, string customerMessage)
+    {
+        if (string.IsNullOrWhiteSpace(options.AdvisorWhatsAppNumber)) return;
+
+        var cooledDown = !state.LastNotifiedAt.HasValue ||
+                         (DateTime.UtcNow - state.LastNotifiedAt.Value).TotalMinutes >= 30;
+
+        if (cooledDown && !string.IsNullOrWhiteSpace(options.AdvisorTemplateName))
+        {
+            var link = $"{options.CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}";
+            var sentTpl = await whatsAppClient.SendTemplateAsync(
+                options.AdvisorWhatsAppNumber,
+                options.AdvisorTemplateName,
+                options.AdvisorTemplateLang,
+                state.Name,
+                state.CustomerNumber,
+                $"Nuevo mensaje en modo humano: {customerMessage}",
+                link);
+            if (sentTpl)
+            {
+                await conversationStore.SetConversationStateAsync(state.CustomerNumber, markNotified: true);
+                return;
+            }
+        }
+
+        var texto = $"📩 *Mensaje de cliente (IA pausada)*\n" +
+                    $"Cliente: *{state.Name}* (`{state.CustomerNumber}`)\n" +
+                    $"Dice: _{(customerMessage.Length > 300 ? customerMessage[..297] + "..." : customerMessage)}_\n" +
+                    $"CRM: {options.CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}\n" +
+                    $"Responder rápido: `/r {state.CustomerNumber} Tu respuesta aquí`";
+
+        await whatsAppClient.SendTextAsync(options.AdvisorWhatsAppNumber, texto);
+        if (cooledDown)
+        {
+            await conversationStore.SetConversationStateAsync(state.CustomerNumber, markNotified: true);
+        }
+    }
+
+    private async Task NotifyAdvisorAsync(ConversationState state, string reason, string summary, bool isPaused)
+    {
+        if (string.IsNullOrWhiteSpace(options.AdvisorWhatsAppNumber)) return;
+
+        var link = $"{options.CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}";
+        var resumenTpl = $"{reason}. {summary}";
+
+        if (!string.IsNullOrWhiteSpace(options.AdvisorTemplateName))
+        {
+            var okTpl = await whatsAppClient.SendTemplateAsync(
+                options.AdvisorWhatsAppNumber,
+                options.AdvisorTemplateName,
+                options.AdvisorTemplateLang,
+                state.Name,
+                state.CustomerNumber,
+                resumenTpl,
+                link);
+            if (okTpl) return;
+        }
+
+        var estadoTxt = isPaused ? "IA PAUSADA (esperando asesor)" : "IA recopilando datos finales";
+        var textoAlerta = $"""
+            🔔 *Traspaso a Asesoría — Power ElectriMK*
+            • *Cliente:* {state.Name} (`{state.CustomerNumber}`)
+            • *Estado:* {estadoTxt}
+            • *Motivo:* {reason}
+            • *Resumen:* {summary}
+            • *Ver historial en CRM:* {link}
+
+            Comandos rápidos desde aquí:
+            `/historial {state.CustomerNumber}`
+            `/r {state.CustomerNumber} Hola, le saluda la Ing. Kely Pacalla...`
+            """;
+
+        await whatsAppClient.SendTextAsync(options.AdvisorWhatsAppNumber, textoAlerta);
+    }
+
+    private static string BuildDeterministicSummary(List<ChatRecord> historial, string lastMessage)
+    {
+        var fallbackItems = historial
+            .Where(h => h.Role == "user")
+            .TakeLast(3)
+            .Select(h => Regex.Replace(h.Message.Replace("\r", " ").Replace("\n", " "), @"\s{2,}", " ").Trim())
+            .Where(s => !string.IsNullOrWhiteSpace(s));
+        var summary = string.Join(" | ", fallbackItems);
+        if (string.IsNullOrWhiteSpace(summary))
+        {
+            summary = Regex.Replace((lastMessage ?? "").Replace("\r", " ").Replace("\n", " "), @"\s{2,}", " ").Trim();
+        }
+        return summary.Length > 260 ? summary[..257] + "..." : summary;
+    }
+}

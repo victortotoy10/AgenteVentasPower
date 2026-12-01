@@ -56,7 +56,7 @@ public record ProformaResult(
 /// Motor determinista de generación de Proformas PDF oficiales Power ElectriMK S.A.S. (A4, QuestPDF).
 /// Todos los cálculos financieros son ejecutados en C# sin intervención generativa.
 /// </summary>
-public class ProformaPdfService
+public class ProformaPdfService : IProformaPdfService
 {
     private static readonly CultureInfo UsCulture = CultureInfo.GetCultureInfo("en-US");
 

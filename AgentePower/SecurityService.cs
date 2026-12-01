@@ -51,7 +51,7 @@ public class SecuritySessionState
 /// Implementa detección de jailbreaks, sanitización XML, Canary Tokens, bloqueo de exfiltración
 /// Markdown y Circuit Breaker para evitar ataques y fugas de datos.
 /// </summary>
-public class SecurityService
+public class SecurityService : ISecurityService
 {
     private readonly ConcurrentDictionary<string, SecuritySessionState> _sessions = new();
 

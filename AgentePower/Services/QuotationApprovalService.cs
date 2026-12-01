@@ -1,0 +1,295 @@
+using System.Globalization;
+using System.Text.Json;
+
+namespace AgentePower.Services;
+
+/// <summary>
+/// Flujo completo de proformas PDF: creación directa, borradores pendientes, aprobación con descuento y rechazo.
+/// </summary>
+public sealed class QuotationApprovalService(
+    ICatalogStore catalogStore,
+    IConversationStore conversationStore,
+    IQuotationStore quotationStore,
+    IProformaPdfService proformaService,
+    IWhatsAppClient whatsAppClient,
+    AgentOptions options)
+{
+    public async Task<string?> TryCreatePendingDraftAsync(ConversationState state, string rawSpec)
+    {
+        try
+        {
+            var (itemsSpec, clientName, clientRuc, clientCity) = ParseProformaDraftSpec(rawSpec, state.Name);
+
+            var parsedItems = new List<ProformaItemInput>();
+            foreach (var entry in itemsSpec.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var kv = entry.Split('=', 2, StringSplitOptions.TrimEntries);
+                if (kv.Length == 0 || string.IsNullOrWhiteSpace(kv[0])) continue;
+
+                var qty = 1.0;
+                if (kv.Length == 2 && double.TryParse(kv[1].Replace(',', '.'), NumberStyles.Any, CultureInfo.InvariantCulture, out var parsedQty) && parsedQty > 0)
+                {
+                    qty = Math.Min(parsedQty, 10000);
+                }
+
+                var prod = await catalogStore.GetProductByCodeAsync(kv[0]);
+                if (prod != null && (prod.Status.Contains("descontinuad", StringComparison.OrdinalIgnoreCase) ||
+                                     prod.Status.Contains("obsolet", StringComparison.OrdinalIgnoreCase)))
+                {
+                    prod = !string.IsNullOrWhiteSpace(prod.SubstituteCode)
+                        ? await catalogStore.GetProductByCodeAsync(prod.SubstituteCode)
+                        : null;
+                }
+                if (prod == null || prod.Price <= 0.0) continue;
+
+                var prodUnit = AgentOptions.ResolveCommercialUnit(prod);
+                parsedItems.Add(new ProformaItemInput(
+                    Code: prod.Code,
+                    Name: prod.Name,
+                    Quantity: qty,
+                    UnitPrice: prod.Price,
+                    Unit: prodUnit == "metro" ? "Mts." : prodUnit,
+                    Brand: prod.Brand
+                ));
+            }
+
+            if (parsedItems.Count == 0) return null;
+
+            var req = new ProformaRequest(
+                CustomerNumber: state.CustomerNumber,
+                CustomerName: clientName,
+                Items: parsedItems,
+                ClientRuc: clientRuc,
+                ClientCity: clientCity,
+                DeliveryNote: "BORRADOR PENDIENTE DE APROBACIÓN - VALIDAR STOCK Y DESCUENTO",
+                Warranty: "12 MESES",
+                PaymentTerms: "CONTADO / POR DEFINIR",
+                AdvisorName: "Ing. Kely Pacalla (Borrador IA)",
+                Status: "pending_approval"
+            );
+
+            var result = await CreateAndRenderAsync(req);
+            await conversationStore.UpdateContactDealValueAsync(state.CustomerNumber, result.Totals.Total);
+            await conversationStore.SetConversationStateAsync(
+                state.CustomerNumber,
+                priority: "high",
+                stage: "quote_requested",
+                handoffReason: $"Proforma borrador #{result.QuoteNumber} pendiente de aprobación",
+                markNotified: true);
+
+            if (!string.IsNullOrWhiteSpace(options.AdvisorWhatsAppNumber))
+            {
+                var caption = $"📋 *Proforma Borrador No. {result.QuoteNumber}* ({clientName})\nTotal PVP ref. (incl. IVA 15%): *${result.Totals.Total:0.00} USD*\n⚠️ _NO enviada al cliente todavía._";
+                await whatsAppClient.SendDocumentAsync(options.AdvisorWhatsAppNumber, result.PdfBytes, result.FileName, caption);
+
+                var itemsSummary = string.Join("\n", parsedItems.Take(5).Select(i => $"• `{i.Code}` x {i.Quantity:0.##} ({i.Unit})"));
+                var link = $"{options.CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}";
+                var advisorPrompt = $"""
+                    📝 *Aprobar Proforma #{result.QuoteNumber}*
+                    • *Cliente:* {clientName} (`{state.CustomerNumber}`) | *RUC/CI:* {clientRuc} | *Ciudad:* {clientCity}
+                    • *Total PVP:* ${result.Totals.Total:0.00} USD (incl. IVA 15%)
+                    {itemsSummary}
+
+                    *Responde para enviar al cliente o revisa en el CRM:*
+                    `/aprobar {result.QuoteNumber}`
+                    `/aprobar {result.QuoteNumber} desc 10`
+                    `/rechazar {result.QuoteNumber}`
+                    CRM: {link}
+                    """;
+                await whatsAppClient.SendTextAsync(options.AdvisorWhatsAppNumber, advisorPrompt);
+            }
+
+            Console.WriteLine($"[PROFORMA BORRADOR] #{result.QuoteNumber} creada para {state.CustomerNumber} ({clientName}) y enviada a revisión del asesor.");
+            return result.QuoteNumber;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO PROFORMA BORRADOR] No se pudo generar borrador: {ex.Message}");
+            return null;
+        }
+    }
+
+    public async Task<QuotationActionResult> ApproveAndSendAsync(
+        string quoteNumber,
+        double discountPercent,
+        string? customDeliveryNote = null)
+    {
+        var q = await quotationStore.GetQuotationByNumberAsync(quoteNumber);
+        if (q == null)
+        {
+            return new QuotationActionResult(false, $"❌ No encontré la proforma `{quoteNumber}`.");
+        }
+        if (!string.Equals(q.Status, "pending_approval", StringComparison.OrdinalIgnoreCase))
+        {
+            return new QuotationActionResult(false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya está en estado `{q.Status}` y no requiere aprobación.", q.TotalAmount);
+        }
+
+        var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        var parsedItems = JsonSerializer.Deserialize<List<ProformaApiItem>>(q.ItemsJson, jsonOpts) ?? [];
+        var items = parsedItems.Select(i => new ProformaItemInput(
+            Code: (i.Code ?? "").Trim(),
+            Name: (i.Name ?? i.Code ?? "Producto eléctrico").Trim(),
+            Quantity: i.Quantity > 0 ? i.Quantity : 1,
+            UnitPrice: i.UnitPrice >= 0 ? i.UnitPrice : 0,
+            Unit: string.IsNullOrWhiteSpace(i.Unit) ? "Unid." : i.Unit.Trim(),
+            Brand: (i.Brand ?? "").Trim()
+        )).ToList();
+
+        if (items.Count == 0)
+        {
+            return new QuotationActionResult(false, $"❌ La proforma *#{q.QuoteNumber}* no contiene ítems válidos.");
+        }
+
+        var pct = Math.Clamp(discountPercent, 0.0, 60.0);
+        var deliveryNote = string.IsNullOrWhiteSpace(customDeliveryNote) ? "TIEMPO DE ENTREGA INMEDIATO" : customDeliveryNote.Trim();
+        var totals = proformaService.CalculateTotals(items, pct, 0.0, includeIva: true);
+
+        var req = new ProformaRequest(
+            CustomerNumber: q.CustomerNumber,
+            CustomerName: q.CustomerName,
+            Items: items,
+            ClientRuc: q.ClientRuc,
+            ClientAddress: q.ClientAddress,
+            ClientCity: q.ClientCity,
+            DiscountPercent: pct,
+            DiscountFixed: 0.0,
+            IncludeIva: true,
+            DeliveryNote: deliveryNote,
+            Warranty: "12 MESES",
+            PaymentTerms: q.PaymentTerms,
+            AdvisorName: "Ing. Kely Pacalla",
+            Status: "sent"
+        );
+
+        var (pdfBytes, _, fileName) = proformaService.GeneratePdf(req, q.QuoteNumber, totals);
+
+        var transitioned = await quotationStore.TryTransitionQuotationStatusAsync(
+            quoteNumber: q.QuoteNumber,
+            expectedStatus: "pending_approval",
+            newStatus: "sent",
+            subtotal: totals.GrossSubtotal,
+            discount: totals.Discount,
+            ivaAmount: totals.Iva15,
+            totalAmount: totals.Total,
+            advisorName: "Ing. Kely Pacalla",
+            deliveryNote: deliveryNote);
+
+        if (!transitioned)
+        {
+            return new QuotationActionResult(false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya fue procesada simultáneamente.", totals.Total);
+        }
+
+        var caption = $"📄 *Cotización Power ElectriMK No. {q.QuoteNumber}*\nTotal (incl. IVA 15%): *${totals.Total:0.00} USD*.";
+        var sent = await whatsAppClient.SendDocumentAsync(q.CustomerNumber, pdfBytes, fileName, caption);
+
+        var histMsg = $"[Proforma PDF #{q.QuoteNumber} aprobada y enviada - Total: ${totals.Total:0.00} USD{(pct > 0 ? $" (Desc. {pct:0.##}%)" : "")}]";
+        await conversationStore.SaveMessageAsync(
+            q.CustomerNumber,
+            "agent",
+            histMsg,
+            mediaUrl: $"/api/proforma/{q.QuoteNumber}",
+            mediaType: "application/pdf");
+        await conversationStore.SetConversationStateAsync(q.CustomerNumber, botActive: false, priority: "high", stage: "negotiation");
+        await conversationStore.UpdateContactLastMessageAsync(q.CustomerNumber, histMsg, resetUnread: true);
+        await conversationStore.UpdateContactDealValueAsync(q.CustomerNumber, totals.Total);
+
+        var advisorResult = sent
+            ? $"✅ Proforma *#{q.QuoteNumber}* aprobada{(pct > 0 ? $" con *{pct:0.##}%* desc." : "")} (Total: *${totals.Total:0.00} USD*) y enviada a `{q.CustomerNumber}`."
+            : $"⚠️ Proforma *#{q.QuoteNumber}* aprobada en sistema (Total: *${totals.Total:0.00} USD*), pero Meta API no confirmó entrega a `{q.CustomerNumber}`.";
+        return new QuotationActionResult(true, advisorResult, totals.Total, sent ? "sent_to_whatsapp" : "stored_locally");
+    }
+
+    public async Task<QuotationActionResult> RejectAsync(string quoteNumber)
+    {
+        var q = await quotationStore.GetQuotationByNumberAsync(quoteNumber);
+        if (q == null)
+        {
+            return new QuotationActionResult(false, $"❌ No encontré la proforma `{quoteNumber}`.");
+        }
+        if (!string.Equals(q.Status, "pending_approval", StringComparison.OrdinalIgnoreCase))
+        {
+            return new QuotationActionResult(false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya está en estado `{q.Status}`.");
+        }
+
+        var transitioned = await quotationStore.TryTransitionQuotationStatusAsync(
+            quoteNumber: q.QuoteNumber,
+            expectedStatus: "pending_approval",
+            newStatus: "rejected");
+
+        if (!transitioned)
+        {
+            return new QuotationActionResult(false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya fue procesada simultáneamente.");
+        }
+
+        await conversationStore.SetConversationStateAsync(q.CustomerNumber, botActive: false, priority: "high", stage: "quote_requested");
+        return new QuotationActionResult(true, $"🗑️ Borrador *#{q.QuoteNumber}* descartado (no enviado al cliente). Puedes responder o emitir una nueva desde el CRM para `{q.CustomerNumber}`.");
+    }
+
+    public async Task<ProformaResult> CreateAndRenderAsync(ProformaRequest req)
+    {
+        var totals = proformaService.CalculateTotals(req.Items, req.DiscountPercent, req.DiscountFixed, req.IncludeIva);
+        var itemsJson = JsonSerializer.Serialize(req.Items.Select(i => new
+        {
+            code = i.Code,
+            name = i.Name,
+            brand = i.Brand,
+            unit = i.Unit,
+            unitPrice = i.UnitPrice,
+            quantity = i.Quantity,
+            subtotal = Math.Round(Math.Max(0, i.Quantity) * Math.Max(0, i.UnitPrice), 2)
+        }));
+
+        var (qid, quoteNumber) = await quotationStore.CreateQuotationRecordAsync(
+            customerNumber: req.CustomerNumber,
+            customerName: req.CustomerName,
+            status: req.Status,
+            itemsJson: itemsJson,
+            subtotal: totals.GrossSubtotal,
+            discount: totals.Discount,
+            ivaAmount: totals.Iva15,
+            totalAmount: totals.Total,
+            paymentTerms: req.PaymentTerms,
+            deliveryNote: req.DeliveryNote,
+            advisorName: req.AdvisorName,
+            clientRuc: req.ClientRuc,
+            clientCity: req.ClientCity,
+            clientAddress: req.ClientAddress
+        );
+
+        var (pdfBytes, filePath, fileName) = proformaService.GeneratePdf(req, quoteNumber, totals);
+        return new ProformaResult(qid, quoteNumber, totals, pdfBytes, filePath, fileName);
+    }
+
+    private static (string ItemsSpec, string ClientName, string ClientRuc, string ClientCity) ParseProformaDraftSpec(string rawSpec, string defaultClientName)
+    {
+        var itemsSpec = rawSpec.Trim();
+        var clientName = defaultClientName;
+        var clientRuc = "N/A";
+        var clientCity = "GUAYAQUIL";
+
+        if (rawSpec.Contains("ITEMS=", StringComparison.OrdinalIgnoreCase) || rawSpec.Contains('|'))
+        {
+            foreach (var part in rawSpec.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var kv = part.Split('=', 2, StringSplitOptions.TrimEntries);
+                if (kv.Length != 2) continue;
+                var key = kv[0].Trim().ToUpperInvariant();
+                var val = kv[1].Trim();
+                if (string.IsNullOrWhiteSpace(val) ||
+                    val.Equals("N/A", StringComparison.OrdinalIgnoreCase) ||
+                    val.Equals("POR DEFINIR", StringComparison.OrdinalIgnoreCase) ||
+                    val == "-")
+                {
+                    continue;
+                }
+
+                if (key == "ITEMS") itemsSpec = val;
+                else if (key == "CLIENTE") clientName = val;
+                else if (key == "RUC") clientRuc = val;
+                else if (key == "CIUDAD") clientCity = val.ToUpperInvariant();
+            }
+        }
+
+        return (itemsSpec, clientName, clientRuc, clientCity);
+    }
+}

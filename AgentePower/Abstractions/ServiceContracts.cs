@@ -1,0 +1,120 @@
+namespace AgentePower;
+
+// =========================================================================
+// Contratos segregados (ISP / DIP) para desacoplar persistencia, canales y lógica
+// =========================================================================
+
+public interface ICatalogStore
+{
+    Task<ProductRecord?> GetProductByExactCodeAsync(string code);
+    Task<ProductRecord?> GetProductByCodeAsync(string code);
+    Task<List<ProductRecord>> SearchProductsAsync(string query, int limit = 5, string? customerNumber = null);
+    Task<(long TotalSkus, long PricedSkus)> GetCatalogStatsAsync();
+    Task RecordSearchTelemetryAsync(IEnumerable<ProductRecord> products, string queryTerm, string? customerNumber);
+    Task<List<Dictionary<string, object>>> GetTopDemandedProductsAsync(int limit = 10);
+    Task<List<Dictionary<string, object>>> GetBrandDemandSummaryAsync();
+    Task<List<Dictionary<string, object>>> GetFamilyDemandSummaryAsync();
+}
+
+public interface IConversationStore
+{
+    Task<bool> TryMarkMessageProcessedAsync(string messageId, string customerNumber);
+    Task UpsertContactOnIncomingMessageAsync(string customerNumber, string? profileName, string messagePreview, bool incrementUnread = true);
+    Task UpdateContactLastMessageAsync(string customerNumber, string messagePreview, bool resetUnread = false);
+    Task UpdateContactDealValueAsync(string customerNumber, double totalAmount);
+    Task<ConversationState> GetConversationStateAsync(string customerNumber);
+    Task SetConversationStateAsync(
+        string customerNumber,
+        bool? botActive = null,
+        string? priority = null,
+        string? stage = null,
+        string? internalNotes = null,
+        string? handoffReason = null,
+        bool markNotified = false);
+    Task<List<PendingLeadInfo>> GetPendingHandoffLeadsAsync(int limit = 10);
+    Task<string?> ResolveCustomerNumberAsync(string inputNumber);
+    Task<List<string>> GetInactiveBotSessionsAsync(int inactivityMinutes, string? excludeNumber = null);
+    Task MarkInactivityNudgeSentAsync(string customerNumber);
+    Task SaveMessageAsync(string customerNumber, string role, string message, string? mediaUrl = null, string? mediaType = null);
+    Task<List<ChatRecord>> GetRecentHistoryAsync(string customerNumber, int limit = 6);
+}
+
+public interface IQuotationStore
+{
+    Task<(int Id, string QuoteNumber)> CreateQuotationRecordAsync(
+        string customerNumber,
+        string customerName,
+        string status,
+        string itemsJson,
+        double subtotal,
+        double discount,
+        double ivaAmount,
+        double totalAmount,
+        string paymentTerms,
+        string deliveryNote,
+        string advisorName,
+        string clientRuc,
+        string clientCity,
+        string clientAddress,
+        string? customQuoteNumber = null);
+
+    Task<QuotationRecord?> GetQuotationByNumberAsync(string quoteNumber);
+    Task<List<QuotationRecord>> GetPendingApprovalQuotationsAsync(string? customerNumber = null, int limit = 20);
+    Task<bool> TryTransitionQuotationStatusAsync(
+        string quoteNumber,
+        string expectedStatus,
+        string newStatus,
+        double? subtotal = null,
+        double? discount = null,
+        double? ivaAmount = null,
+        double? totalAmount = null,
+        string? advisorName = null,
+        string? deliveryNote = null);
+}
+
+public interface IWhatsAppClient
+{
+    Task<(byte[]? Bytes, string? MimeType)> DownloadMediaAsync(string mediaId);
+    Task<bool> SendTextAsync(string recipientPhone, string text);
+    Task<bool> SendTemplateAsync(string recipientPhone, string templateName, string languageCode, string clientName, string customerNumber, string summary, string crmLink);
+    Task<string?> UploadMediaAsync(byte[] fileBytes, string fileName, string mimeType);
+    Task<bool> SendDocumentAsync(string recipientPhone, byte[] documentBytes, string fileName, string? caption = null, string mimeType = "application/pdf");
+    Task<bool> SendImageAsync(string recipientPhone, byte[] imageBytes, string fileName, string mimeType, string? caption = null);
+}
+
+public interface IMediaStorageService
+{
+    string NormalizeMimeType(string? rawMime);
+    string ResolveSafeExtension(string? originalFilename, string cleanMime);
+    string GetContentTypeFromExtension(string ext);
+    Task<(string? Url, string? CleanMime)> SaveMediaToDiskAsync(byte[] bytes, string? mimeType, string? preferredId, string? originalFilename = null);
+    bool TryResolveSafeMediaPath(string folder, string filename, out string fullPath, out string contentType);
+}
+
+public interface IAiAgentService
+{
+    Task<string> AskGeminiAsync(
+        string customerNumber,
+        string customerText,
+        byte[]? mediaBytes = null,
+        string? mediaMimeType = null,
+        string? extractedDocumentText = null,
+        string? savedMediaUrl = null,
+        string? savedMediaType = null);
+}
+
+public interface ISecurityService
+{
+    string GenerateCanaryToken();
+    bool IsCustomerBlocked(string customerNumber);
+    SecurityInputResult ValidateInput(string customerNumber, string userText);
+    SecurityOutputResult ValidateOutput(string customerNumber, string llmResponse, string canaryToken);
+    SecurityDocumentResult ValidatePdfDocument(string fileName, byte[] fileBytes);
+    SecurityDocumentResult ValidateAndExtractSpreadsheet(string fileName, byte[] fileBytes, string? mimeType = null);
+}
+
+public interface IProformaPdfService
+{
+    ProformaTotals CalculateTotals(List<ProformaItemInput> items, double discountPercent = 0.0, double discountFixed = 0.0, bool includeIva = true);
+    (byte[] PdfBytes, string FilePath, string FileName) GeneratePdf(ProformaRequest req, string quoteNumber, ProformaTotals totals);
+}
