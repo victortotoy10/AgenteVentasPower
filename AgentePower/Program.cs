@@ -111,13 +111,13 @@ var regexComplexThinking = new Regex(
     @"\b(equivalente|sustituto|reemplazo|compatible|compatibilidad|comparar|diferencia|vs\.?|versus|trif[aá]sic[oa]|monof[aá]sic[oa]|arranque|estrella|tri[aá]ngulo|tablero|diagrama|esquema|calcular|dimensionar|kw|hp|kva|440v|480v|media\s+tensi[oó]n|variador|plc|profinet|modbus|lista|listado|varios\s+productos|proforma\s+de\s+los)\b",
     RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-static bool ShouldUseThinkingMode(string text, bool hasMedia, bool hasDoc, Regex complexRegex)
+static bool ShouldUseThinkingMode(string text, bool hasMedia, bool hasDoc, Regex? complexRegex)
 {
     if (hasMedia || hasDoc) return true;
     var trimmed = (text ?? string.Empty).Trim();
     if (trimmed.Length >= 140) return true;
     if (trimmed.Count(c => c == '\n') >= 2) return true;
-    return complexRegex.IsMatch(trimmed);
+    return complexRegex != null && complexRegex.IsMatch(trimmed);
 }
 
 static string NormalizeMimeType(string? rawMime)
@@ -417,12 +417,19 @@ async Task<string> ConsultarGemini(
             var usCulture = System.Globalization.CultureInfo.GetCultureInfo("en-US");
             foreach (var p in productos)
             {
-                var priceInfo = p.Price > 0.0
+                var isDiscontinued = p.Status.Contains("descontinuad", StringComparison.OrdinalIgnoreCase) ||
+                                     p.Status.Contains("obsolet", StringComparison.OrdinalIgnoreCase);
+                var vigenciaInfo = isDiscontinued
+                    ? (!string.IsNullOrWhiteSpace(p.SubstituteCode)
+                        ? $" | ESTADO: DESCONTINUADO -> SUSTITUTO OFICIAL: {p.SubstituteCode}"
+                        : " | ESTADO: DESCONTINUADO")
+                    : "";
+                var priceInfo = !isDiscontinued && p.Price > 0.0
                     ? $" | PVP Lista (sin IVA): ${p.Price.ToString("0.00", usCulture)} USD/{p.Unit} | Stock ref: {p.Stock}"
-                    : " | Precio: Bajo consulta con asesora comercial";
+                    : (isDiscontinued ? "" : " | Precio: Bajo consulta con asesora comercial");
                 var specsShort = TruncateField(p.TechnicalSpecs, 160);
                 var appShort = TruncateField(p.Application, 90);
-                promptBuilder.AppendLine($"- [{p.Brand} | {p.BusinessLine}] {p.Name} (Cód: {p.Code} | Serie: {p.Series}) | Familia: {p.Family}{priceInfo} | Specs: {specsShort} | Aplicación: {appShort}");
+                promptBuilder.AppendLine($"- [{p.Brand} | {p.BusinessLine}] {p.Name} (Cód: {p.Code} | Serie: {p.Series}) | Familia: {p.Family}{vigenciaInfo}{priceInfo} | Specs: {specsShort} | Aplicación: {appShort}");
             }
         }
         else
@@ -510,12 +517,13 @@ async Task<string> ConsultarGemini(
                - PROHIBIDO recitar listas de marcas no pedidas. Si pide una marca/código específico, cíñete 100% a esa marca (salvo que pida equivalentes).
                - Si consulta por parámetro sin marca, ofrece directo la referencia comercial adecuada en <catalogo_disponible>.
                - Si pregunta "¿qué marcas trabajan?", resume brevemente que somos distribuidores multimarca en baja/media tensión, control y automatización, y pregunta qué material busca.
-            6. CERO FRICCIÓN E INVENTARIO REALISTA (SIN INTERROGAR):
+            6. CERO FRICCIÓN, VIGENCIA E INVENTARIO REALISTA:
                - NUNCA preguntes kA, curva de disparo ni voltaje teórico si el cliente no los dio.
-               - Cuando consulten stock o cantidades, responde estilo práctico: confirma el modelo/referencia disponible en catálogo y explica en una línea que el stock exacto depende de la bodega y cantidad requerida, haciendo una sola pregunta útil (ciudad/cantidad/bodega).
+               - Si un producto en <catalogo_disponible> aparece marcado como `DESCONTINUADO`, infórmalo claramente y ofrece directamente su `SUSTITUTO OFICIAL` (nunca cotices códigos descontinuados).
+               - Cuando consulten stock o cantidades, confirma la referencia disponible en catálogo y explica en una línea que el stock exacto depende de la bodega y cantidad requerida, haciendo una sola pregunta útil (ciudad/cantidad).
                - JAMÁS digas "no lo tengo en mi catálogo", "no aparece en mi base de datos" ni "no dispongo en nuestro stock actual".
-            7. PROFORMA PDF REFERENCIAL:
-               - Si piden cotizar/proformar ítems concretos que tienen `PVP Lista (sin IVA)` en <catalogo_disponible>, menciona brevemente el total referencial, avisa que enviamos la proforma referencial en PDF al chat, y añade EXCLUSIVAMENTE en la última línea (sin mencionarlo ni explicarlo en el texto):
+            7. PROFORMA PDF BORRADOR (CON VALIDACIÓN DEL ASESOR):
+               - Si piden cotizar/proformar ítems concretos vigentes que tienen `PVP Lista (sin IVA)` en <catalogo_disponible>, menciona brevemente el PVP referencial (+ IVA 15%), indica que ya generaste el borrador de la proforma para que nuestra asesora valide stock/descuentos y se la envíe enseguida (NUNCA digas "ya te envié el PDF"), y añade EXCLUSIVAMENTE en la última línea (sin mencionarlo ni explicarlo en el texto):
                  [[PROFORMA_REF: CODIGO1=CANTIDAD1; CODIGO2=CANTIDAD2]]
                - Si no hay precio listado o piden cantidades grandes/empresa, haz UNA sola pregunta corta de cierre ("¿Cuántas unidades necesitas y a nombre de qué empresa o ciudad emitimos la proforma?").
             8. FORMATO Y CONCISIÓN ESTRICTA DE WHATSAPP (MÁXIMO 2 PÁRRAFOS CORTOS):
@@ -623,7 +631,7 @@ async Task<(byte[]? Bytes, string? MimeType)> DescargarMediaWhatsApp(string medi
             return (null, null);
         }
 
-        var httpClientFactory = app.Services.GetRequiredService<IHttpClientFactory>();
+        var httpClientFactory = app!.Services.GetRequiredService<IHttpClientFactory>();
         var httpClient = httpClientFactory.CreateClient();
 
         // 1. Obtener la URL temporal de descarga desde Meta Graph API
@@ -696,7 +704,7 @@ async Task<bool> EnviarWhatsAppPayloadAsync(object payload, string logLabel)
             return false;
         }
 
-        var httpClientFactory = app.Services.GetRequiredService<IHttpClientFactory>();
+        var httpClientFactory = app!.Services.GetRequiredService<IHttpClientFactory>();
         var httpClient = httpClientFactory.CreateClient();
 
         var jsonPayload = JsonSerializer.Serialize(payload);
@@ -1215,17 +1223,17 @@ async Task ProcessSingleMessageAsync(
     var respuestaCliente = Regex.Replace(respuestaBrutaIa, @"\[\[PROFORMA_REF:[^\]]*\]\]", string.Empty, RegexOptions.IgnoreCase).Trim();
     if (string.IsNullOrWhiteSpace(respuestaCliente))
     {
-        respuestaCliente = "Con gusto te comparto nuestra proforma referencial. La *Ing. Kely Pacalla* valida disponibilidad y descuentos corporativos enseguida.";
+        respuestaCliente = "Con gusto generé el borrador de tu proforma. Nuestra asesora comercial valida disponibilidad y descuentos para enviártela enseguida.";
     }
 
     Console.WriteLine($"[RESPUESTA GEMINI] Para: {numeroCliente} - Respuesta: {respuestaCliente}");
     await EnviarMensajeWhatsApp(numeroCliente, respuestaCliente);
     await dbService.UpdateContactLastMessageAsync(numeroCliente, respuestaCliente, resetUnread: false);
 
-    // 5b. Si el modelo incluyó marcador [[PROFORMA_REF: COD=CANT; ...]], generar y enviar PDF determinista
+    // 5b. Si el modelo incluyó marcador [[PROFORMA_REF: COD=CANT; ...]], generar borrador PDF y enviarlo SOLO al asesor para aprobación
     if (refMatch.Success && !esAsesora)
     {
-        await TryGenerateAndSendReferentialProformaAsync(state, refMatch.Groups[1].Value, dbService, proformaService);
+        await TryCreatePendingProformaForApprovalAsync(state, refMatch.Groups[1].Value, dbService, proformaService);
     }
 
     // 6. Evaluar traspaso a la Ing. Kely (pausa + resumen + alerta)
@@ -1242,14 +1250,19 @@ async Task ProcessSingleMessageAsync(
 
 async Task ProcesarComandoAsesoraAsync(string advisorNumber, string rawCommand, DatabaseService dbService)
 {
+    var tokens = rawCommand.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+    var cmd = tokens[0].ToLowerInvariant();
     var parts = rawCommand.Trim().Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
-    var cmd = parts[0].ToLowerInvariant();
 
     if (cmd is "/ayuda" or "/menu" or "/help")
     {
         var ayuda = """
             *Comandos de Asesoría Power ElectriMK*
             • */pendientes* — Ver clientes en espera o pausados.
+            • */proformas* — Ver proformas borrador pendientes de aprobación.
+            • */aprobar <num>* — Aprobar proforma y enviarla al cliente.
+            • */aprobar <num> desc 10* — Aplicar % de descuento y enviar al cliente.
+            • */rechazar <num>* — Descartar borrador sin enviar al cliente.
             • */historial <número>* — Ver últimos 10 mensajes del cliente.
             • */r <número> <mensaje>* — Responder al cliente desde el chat oficial (pausa la IA).
             • */pausar <número>* — Silenciar la IA para atender manualmente.
@@ -1277,6 +1290,69 @@ async Task ProcesarComandoAsesoraAsync(string advisorNumber, string rawCommand, 
             sb.AppendLine($"  _{preview}_");
         }
         await EnviarMensajeWhatsApp(advisorNumber, sb.ToString().TrimEnd());
+        return;
+    }
+
+    if (cmd == "/proformas")
+    {
+        var pending = await dbService.GetPendingApprovalQuotationsAsync(limit: 10);
+        if (pending.Count == 0)
+        {
+            await EnviarMensajeWhatsApp(advisorNumber, "No hay proformas pendientes de aprobación en este momento.");
+            return;
+        }
+
+        var sb = new StringBuilder("*Proformas borrador por aprobar:*\n");
+        foreach (var q in pending)
+        {
+            sb.AppendLine($"• *#{q.QuoteNumber}* — {q.CustomerName} (`{q.CustomerNumber}`) — *${q.TotalAmount:0.00} USD*");
+            sb.AppendLine($"  `/aprobar {q.QuoteNumber}`  |  `/rechazar {q.QuoteNumber}`");
+        }
+        await EnviarMensajeWhatsApp(advisorNumber, sb.ToString().TrimEnd());
+        return;
+    }
+
+    if (cmd == "/aprobar")
+    {
+        if (tokens.Length < 2)
+        {
+            await EnviarMensajeWhatsApp(advisorNumber, "Uso: */aprobar <num_proforma>* o */aprobar <num_proforma> desc 10*");
+            return;
+        }
+
+        var quoteNo = new string(tokens[1].Where(char.IsLetterOrDigit).ToArray());
+        var discountPct = 0.0;
+        if (tokens.Length >= 4 && tokens[2].Equals("desc", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!double.TryParse(tokens[3].Replace(',', '.'), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out discountPct) ||
+                discountPct < 0 || discountPct > 60)
+            {
+                await EnviarMensajeWhatsApp(advisorNumber, "Descuento inválido. Usa un porcentaje entre 0 y 60. Ejemplo: `/aprobar 202612000004 desc 10`");
+                return;
+            }
+        }
+        else if (tokens.Length >= 3 && double.TryParse(tokens[2].TrimEnd('%').Replace(',', '.'), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var rawPct) && rawPct >= 0 && rawPct <= 60)
+        {
+            discountPct = rawPct;
+        }
+
+        var proformaSvc = app!.Services.GetRequiredService<ProformaPdfService>();
+        var res = await ApproveAndSendQuotationAsync(quoteNo, discountPct, null, dbService, proformaSvc);
+        await EnviarMensajeWhatsApp(advisorNumber, res.Message);
+        return;
+    }
+
+    if (cmd == "/rechazar")
+    {
+        if (tokens.Length < 2)
+        {
+            await EnviarMensajeWhatsApp(advisorNumber, "Uso: */rechazar <num_proforma>*");
+            return;
+        }
+
+        var quoteNo = new string(tokens[1].Where(char.IsLetterOrDigit).ToArray());
+        var res = await RejectQuotationAsync(quoteNo, dbService);
+        await EnviarMensajeWhatsApp(advisorNumber, res.Message);
         return;
     }
 
@@ -1535,7 +1611,7 @@ async Task NotificarAsesoraHandoffAsync(
     await EnviarMensajeWhatsApp(AdvisorWhatsAppNumber, textoAlerta);
 }
 
-async Task TryGenerateAndSendReferentialProformaAsync(
+async Task TryCreatePendingProformaForApprovalAsync(
     ConversationState state,
     string rawSpec,
     DatabaseService dbService,
@@ -1556,6 +1632,13 @@ async Task TryGenerateAndSendReferentialProformaAsync(
             }
 
             var prod = await dbService.GetProductByCodeAsync(kv[0]);
+            if (prod != null && (prod.Status.Contains("descontinuad", StringComparison.OrdinalIgnoreCase) ||
+                                 prod.Status.Contains("obsolet", StringComparison.OrdinalIgnoreCase)))
+            {
+                prod = !string.IsNullOrWhiteSpace(prod.SubstituteCode)
+                    ? await dbService.GetProductByCodeAsync(prod.SubstituteCode)
+                    : null;
+            }
             if (prod == null || prod.Price <= 0.0 || Math.Abs(prod.Price - 1.0) < 1e-6) continue;
 
             parsedItems.Add(new ProformaItemInput(
@@ -1574,33 +1657,168 @@ async Task TryGenerateAndSendReferentialProformaAsync(
             CustomerNumber: state.CustomerNumber,
             CustomerName: state.Name,
             Items: parsedItems,
-            DeliveryNote: "PROFORMA REFERENCIAL PVP LISTA - SUJETA A DESCUENTO Y VALIDACIÓN DE STOCK",
+            DeliveryNote: "BORRADOR PENDIENTE DE APROBACIÓN - VALIDAR STOCK Y DESCUENTO",
             Warranty: "12 MESES",
             PaymentTerms: "CONTADO / POR DEFINIR",
-            AdvisorName: "Asesor Virtual Power ElectriMK (Ref. Ing. Kely Pacalla)",
-            Status: "sent"
+            AdvisorName: "Ing. Kely Pacalla (Borrador IA)",
+            Status: "pending_approval"
         );
 
         var result = await CreateAndRenderProformaAsync(req, dbService, proformaService);
-        var caption = $"📄 Proforma Referencial No. {result.QuoteNumber} — Total ref. (incl. IVA 15%): ${result.Totals.Total:0.00} USD.\n_La Ing. Kely Pacalla validará stock y descuentos corporativos._";
-        var sentPdf = await EnviarDocumentoWhatsAppAsync(state.CustomerNumber, result.PdfBytes, result.FileName, caption);
-        if (sentPdf)
+        await UpdateContactDealValueAsync(dbService, state.CustomerNumber, result.Totals.Total);
+        await dbService.SetConversationStateAsync(
+            state.CustomerNumber,
+            priority: "high",
+            stage: "quote_requested",
+            handoffReason: $"Proforma borrador #{result.QuoteNumber} pendiente de aprobación",
+            markNotified: true);
+
+        if (!string.IsNullOrWhiteSpace(AdvisorWhatsAppNumber))
         {
-            var note = $"[Proforma PDF Referencial #{result.QuoteNumber} enviada - Total: ${result.Totals.Total:0.00}]";
-            await dbService.SaveMessageAsync(
-                state.CustomerNumber,
-                "model",
-                note,
-                mediaUrl: $"/api/proforma/{result.QuoteNumber}",
-                mediaType: "application/pdf");
-            await dbService.UpdateContactLastMessageAsync(state.CustomerNumber, note, resetUnread: false);
-            await UpdateContactDealValueAsync(dbService, state.CustomerNumber, result.Totals.Total);
+            var caption = $"📋 *Proforma Borrador No. {result.QuoteNumber}* ({state.Name})\nTotal PVP ref. (incl. IVA 15%): *${result.Totals.Total:0.00} USD*\n⚠️ _NO enviada al cliente todavía._";
+            await EnviarDocumentoWhatsAppAsync(AdvisorWhatsAppNumber, result.PdfBytes, result.FileName, caption);
+
+            var itemsSummary = string.Join("\n", parsedItems.Take(5).Select(i => $"• `{i.Code}` x {i.Quantity:0.##} ({i.Unit})"));
+            var link = $"{CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}";
+            var advisorPrompt = $"""
+                📝 *Aprobar Proforma #{result.QuoteNumber}*
+                • *Cliente:* {state.Name} (`{state.CustomerNumber}`)
+                • *Total PVP:* ${result.Totals.Total:0.00} USD (incl. IVA 15%)
+                {itemsSummary}
+
+                *Responde para enviar al cliente o revisa en el CRM:*
+                `/aprobar {result.QuoteNumber}`
+                `/aprobar {result.QuoteNumber} desc 10`
+                `/rechazar {result.QuoteNumber}`
+                CRM: {link}
+                """;
+            await EnviarMensajeWhatsApp(AdvisorWhatsAppNumber, advisorPrompt);
         }
+
+        Console.WriteLine($"[PROFORMA BORRADOR] #{result.QuoteNumber} creada para {state.CustomerNumber} y enviada a revisión del asesor.");
     }
     catch (Exception ex)
     {
-        Console.WriteLine($"[AVISO PROFORMA REF] No se pudo enviar PDF referencial: {ex.Message}");
+        Console.WriteLine($"[AVISO PROFORMA BORRADOR] No se pudo generar borrador: {ex.Message}");
     }
+}
+
+async Task<(bool Ok, string Message, double Total, bool SentToWhatsApp)> ApproveAndSendQuotationAsync(
+    string quoteNumber,
+    double discountPercent,
+    string? customDeliveryNote,
+    DatabaseService dbService,
+    ProformaPdfService proformaService)
+{
+    var q = await dbService.GetQuotationByNumberAsync(quoteNumber);
+    if (q == null)
+    {
+        return (false, $"❌ No encontré la proforma `{quoteNumber}`.", 0, false);
+    }
+    if (!string.Equals(q.Status, "pending_approval", StringComparison.OrdinalIgnoreCase))
+    {
+        return (false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya está en estado `{q.Status}` y no requiere aprobación.", q.TotalAmount, false);
+    }
+
+    var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+    var parsedItems = JsonSerializer.Deserialize<List<ProformaApiItem>>(q.ItemsJson, jsonOpts) ?? [];
+    var items = parsedItems.Select(i => new ProformaItemInput(
+        Code: (i.Code ?? "").Trim(),
+        Name: (i.Name ?? i.Code ?? "Producto eléctrico").Trim(),
+        Quantity: i.Quantity > 0 ? i.Quantity : 1,
+        UnitPrice: i.UnitPrice >= 0 ? i.UnitPrice : 0,
+        Unit: string.IsNullOrWhiteSpace(i.Unit) ? "Unid." : i.Unit.Trim(),
+        Brand: (i.Brand ?? "").Trim()
+    )).ToList();
+
+    if (items.Count == 0)
+    {
+        return (false, $"❌ La proforma *#{q.QuoteNumber}* no contiene ítems válidos.", 0, false);
+    }
+
+    var pct = Math.Clamp(discountPercent, 0.0, 60.0);
+    var deliveryNote = string.IsNullOrWhiteSpace(customDeliveryNote) ? "TIEMPO DE ENTREGA INMEDIATO" : customDeliveryNote.Trim();
+    var totals = proformaService.CalculateTotals(items, pct, 0.0, includeIva: true);
+
+    var req = new ProformaRequest(
+        CustomerNumber: q.CustomerNumber,
+        CustomerName: q.CustomerName,
+        Items: items,
+        ClientRuc: q.ClientRuc,
+        ClientAddress: q.ClientAddress,
+        ClientCity: q.ClientCity,
+        DiscountPercent: pct,
+        DiscountFixed: 0.0,
+        IncludeIva: true,
+        DeliveryNote: deliveryNote,
+        Warranty: "12 MESES",
+        PaymentTerms: q.PaymentTerms,
+        AdvisorName: "Ing. Kely Pacalla",
+        Status: "sent"
+    );
+
+    var (pdfBytes, _, fileName) = proformaService.GeneratePdf(req, q.QuoteNumber, totals);
+
+    var transitioned = await dbService.TryTransitionQuotationStatusAsync(
+        quoteNumber: q.QuoteNumber,
+        expectedStatus: "pending_approval",
+        newStatus: "sent",
+        subtotal: totals.GrossSubtotal,
+        discount: totals.Discount,
+        ivaAmount: totals.Iva15,
+        totalAmount: totals.Total,
+        advisorName: "Ing. Kely Pacalla",
+        deliveryNote: deliveryNote);
+
+    if (!transitioned)
+    {
+        return (false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya fue procesada simultáneamente.", totals.Total, false);
+    }
+
+    var caption = $"📄 *Cotización Power ElectriMK No. {q.QuoteNumber}*\nTotal (incl. IVA 15%): *${totals.Total:0.00} USD*.";
+    var sent = await EnviarDocumentoWhatsAppAsync(q.CustomerNumber, pdfBytes, fileName, caption);
+
+    var histMsg = $"[Proforma PDF #{q.QuoteNumber} aprobada y enviada - Total: ${totals.Total:0.00} USD{(pct > 0 ? $" (Desc. {pct:0.##}%)" : "")}]";
+    await dbService.SaveMessageAsync(
+        q.CustomerNumber,
+        "agent",
+        histMsg,
+        mediaUrl: $"/api/proforma/{q.QuoteNumber}",
+        mediaType: "application/pdf");
+    await dbService.SetConversationStateAsync(q.CustomerNumber, botActive: false, priority: "high", stage: "negotiation");
+    await dbService.UpdateContactLastMessageAsync(q.CustomerNumber, histMsg, resetUnread: true);
+    await UpdateContactDealValueAsync(dbService, q.CustomerNumber, totals.Total);
+
+    var advisorResult = sent
+        ? $"✅ Proforma *#{q.QuoteNumber}* aprobada{(pct > 0 ? $" con *{pct:0.##}%* desc." : "")} (Total: *${totals.Total:0.00} USD*) y enviada a `{q.CustomerNumber}`."
+        : $"⚠️ Proforma *#{q.QuoteNumber}* aprobada en sistema (Total: *${totals.Total:0.00} USD*), pero Meta API no confirmó entrega a `{q.CustomerNumber}`.";
+    return (true, advisorResult, totals.Total, sent);
+}
+
+async Task<(bool Ok, string Message)> RejectQuotationAsync(string quoteNumber, DatabaseService dbService)
+{
+    var q = await dbService.GetQuotationByNumberAsync(quoteNumber);
+    if (q == null)
+    {
+        return (false, $"❌ No encontré la proforma `{quoteNumber}`.");
+    }
+    if (!string.Equals(q.Status, "pending_approval", StringComparison.OrdinalIgnoreCase))
+    {
+        return (false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya está en estado `{q.Status}`.");
+    }
+
+    var transitioned = await dbService.TryTransitionQuotationStatusAsync(
+        quoteNumber: q.QuoteNumber,
+        expectedStatus: "pending_approval",
+        newStatus: "rejected");
+
+    if (!transitioned)
+    {
+        return (false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya fue procesada simultáneamente.");
+    }
+
+    await dbService.SetConversationStateAsync(q.CustomerNumber, botActive: false, priority: "high", stage: "quote_requested");
+    return (true, $"🗑️ Borrador *#{q.QuoteNumber}* descartado (no enviado al cliente). Puedes responder o emitir una nueva desde el CRM para `{q.CustomerNumber}`.");
 }
 
 async Task<ProformaResult> CreateAndRenderProformaAsync(
@@ -1745,6 +1963,57 @@ app.MapPost("/api/proforma/enviar", async (
 })
 .WithName("SendProformaPdfWhatsApp")
 .WithSummary("Genera Proforma PDF oficial y la envía por WhatsApp al cliente");
+
+app.MapGet("/api/proforma/pendientes", async (HttpRequest req, [FromQuery] string? customerNumber, DatabaseService db) =>
+{
+    if (!IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    var list = await db.GetPendingApprovalQuotationsAsync(customerNumber, limit: 25);
+    return Results.Ok(new { success = true, data = list });
+})
+.WithName("GetPendingApprovalProformas")
+.WithSummary("Lista las proformas borrador pendientes de aprobación del asesor");
+
+app.MapPost("/api/proforma/{quoteNumber}/aprobar", async (
+    HttpRequest req,
+    string quoteNumber,
+    [FromBody] QuotationApprovalApiPayload? body,
+    DatabaseService db,
+    ProformaPdfService pdfSvc) =>
+{
+    if (!IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    var safeNo = new string((quoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
+    if (string.IsNullOrWhiteSpace(safeNo)) return Results.BadRequest(new { success = false, error = "Número de proforma inválido." });
+
+    var res = await ApproveAndSendQuotationAsync(
+        safeNo,
+        body?.DiscountPercent ?? 0.0,
+        body?.DeliveryNote,
+        db,
+        pdfSvc);
+
+    return res.Ok
+        ? Results.Ok(new { success = true, message = res.Message, totalAmount = res.Total, dispatchStatus = res.SentToWhatsApp ? "sent_to_whatsapp" : "stored_locally" })
+        : Results.BadRequest(new { success = false, error = res.Message });
+})
+.WithName("ApproveProformaAndSend")
+.WithSummary("Aprueba una proforma borrador (con descuento opcional) y la envía al cliente por WhatsApp");
+
+app.MapPost("/api/proforma/{quoteNumber}/rechazar", async (
+    HttpRequest req,
+    string quoteNumber,
+    DatabaseService db) =>
+{
+    if (!IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    var safeNo = new string((quoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
+    if (string.IsNullOrWhiteSpace(safeNo)) return Results.BadRequest(new { success = false, error = "Número de proforma inválido." });
+
+    var res = await RejectQuotationAsync(safeNo, db);
+    return res.Ok
+        ? Results.Ok(new { success = true, message = res.Message })
+        : Results.BadRequest(new { success = false, error = res.Message });
+})
+.WithName("RejectProformaDraft")
+.WithSummary("Descarta una proforma borrador sin enviarla al cliente");
 
 app.MapGet("/api/proforma/{quoteNumber}", (HttpRequest req, string quoteNumber) =>
 {
@@ -1995,6 +2264,11 @@ public record WhatsAppDocument(
     [property: JsonPropertyName("sha256")] string? Sha256,
     [property: JsonPropertyName("filename")] string? Filename,
     [property: JsonPropertyName("caption")] string? Caption
+);
+
+public record QuotationApprovalApiPayload(
+    [property: JsonPropertyName("discountPercent")] double? DiscountPercent,
+    [property: JsonPropertyName("deliveryNote")] string? DeliveryNote
 );
 
 public record ProformaApiItem(

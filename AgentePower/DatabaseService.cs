@@ -1,11 +1,32 @@
 using Microsoft.Data.Sqlite;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
 namespace AgentePower;
 
 public record ChatRecord(string Role, string Message);
+
+public record QuotationRecord(
+    int Id,
+    string QuoteNumber,
+    string CustomerNumber,
+    string CustomerName,
+    string Status,
+    string ItemsJson,
+    double Subtotal,
+    double Discount,
+    double IvaAmount,
+    double TotalAmount,
+    string PaymentTerms,
+    string DeliveryNote,
+    string AdvisorName,
+    string ClientRuc,
+    string ClientCity,
+    string ClientAddress,
+    string CreatedAt
+);
 
 public record ConversationState(
     string CustomerNumber,
@@ -46,7 +67,9 @@ public record ProductRecord(
     int SearchCount = 0,
     double Price = 0.0,
     int Stock = 0,
-    string Unit = "Unid."
+    string Unit = "Unid.",
+    string SubstituteCode = "",
+    string PriceUpdatedAt = ""
 )
 {
     // Propiedad de compatibilidad con código previo si es requerida
@@ -77,7 +100,7 @@ public class DatabaseService
             PRAGMA journal_mode = WAL;          -- Concurrencia alta de lectura y escritura
             PRAGMA synchronous = NORMAL;        -- Minimiza esperas de I/O a disco
             PRAGMA busy_timeout = 5000;         -- Espera ante contención compartida con CRM
-            PRAGMA cache_size = -64000;         -- 64 MB de caché en RAM para páginas e índices
+            PRAGMA cache_size = -16000;         -- 16 MB de caché en RAM (O2: < 250 MB total)
             PRAGMA temp_store = MEMORY;         -- Almacenamiento temporal en RAM
         """;
         pragmaCmd.ExecuteNonQuery();
@@ -180,6 +203,7 @@ public class DatabaseService
                 Series TEXT,
                 QueryTerm TEXT NOT NULL,
                 CustomerNumber TEXT,
+                CustomerUuid TEXT,
                 CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS idx_analytics_code ON ProductSearchAnalytics (ProductCode);
@@ -236,7 +260,10 @@ public class DatabaseService
             "ALTER TABLE ConversationSettings ADD COLUMN LastNotifiedAt DATETIME;",
             "ALTER TABLE ConversationSettings ADD COLUMN InactivityNudgeSent INTEGER DEFAULT 0;",
             "ALTER TABLE ChatHistory ADD COLUMN MediaUrl TEXT;",
-            "ALTER TABLE ChatHistory ADD COLUMN MediaType TEXT;"
+            "ALTER TABLE ChatHistory ADD COLUMN MediaType TEXT;",
+            "ALTER TABLE ProductsCatalog ADD COLUMN SubstituteCode TEXT;",
+            "ALTER TABLE ProductsCatalog ADD COLUMN PriceUpdatedAt DATETIME;",
+            "ALTER TABLE ProductSearchAnalytics ADD COLUMN CustomerUuid TEXT;"
         })
         {
             try
@@ -569,11 +596,13 @@ public class DatabaseService
         SearchCount: reader.IsDBNull(10) ? 0 : reader.GetInt32(10),
         Price: reader.IsDBNull(11) ? 0.0 : reader.GetDouble(11),
         Stock: reader.IsDBNull(12) ? 0 : reader.GetInt32(12),
-        Unit: reader.IsDBNull(13) ? "Unid." : reader.GetString(13)
+        Unit: reader.IsDBNull(13) ? "Unid." : reader.GetString(13),
+        SubstituteCode: reader.FieldCount > 14 && !reader.IsDBNull(14) ? reader.GetString(14) : "",
+        PriceUpdatedAt: reader.FieldCount > 15 && !reader.IsDBNull(15) ? reader.GetString(15) : ""
     );
 
     /// <summary>
-    /// Búsqueda de alta velocidad por Código Exacto (B-Tree Seek en < 0.5 ms para Compras).
+    /// Búsqueda de alta velocidad por Código Exacto (B-Tree Seek en &lt; 0.5 ms para Compras).
     /// </summary>
     public async Task<ProductRecord?> GetProductByExactCodeAsync(string code)
     {
@@ -587,7 +616,8 @@ public class DatabaseService
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
                 SELECT Brand, BusinessLine, Family, Series, Code, Name, Description, TechnicalSpecs, Application, Status,
-                       COALESCE(SearchCount, 0), COALESCE(Price, 0.0), COALESCE(Stock, 0), COALESCE(Unit, 'Unid.')
+                       COALESCE(SearchCount, 0), COALESCE(Price, 0.0), COALESCE(Stock, 0), COALESCE(Unit, 'Unid.'),
+                       COALESCE(SubstituteCode, ''), COALESCE(PriceUpdatedAt, '')
                 FROM ProductsCatalog
                 WHERE UPPER(Code) = @Code
                 LIMIT 1;
@@ -1243,7 +1273,8 @@ public class DatabaseService
                 await using var cmd = connection.CreateCommand();
                 cmd.CommandText = """
                     SELECT p.Brand, p.BusinessLine, p.Family, p.Series, p.Code, p.Name, p.Description, p.TechnicalSpecs, p.Application, p.Status,
-                           COALESCE(p.SearchCount, 0), COALESCE(p.Price, 0.0), COALESCE(p.Stock, 0), COALESCE(p.Unit, 'Unid.')
+                           COALESCE(p.SearchCount, 0), COALESCE(p.Price, 0.0), COALESCE(p.Stock, 0), COALESCE(p.Unit, 'Unid.'),
+                           COALESCE(p.SubstituteCode, ''), COALESCE(p.PriceUpdatedAt, '')
                     FROM Products_FTS f
                     JOIN ProductsCatalog p ON p.Id = f.rowid
                     WHERE Products_FTS MATCH @FtsQuery
@@ -1295,7 +1326,8 @@ public class DatabaseService
 
                     fallbackCmd.CommandText = $"""
                         SELECT Brand, BusinessLine, Family, Series, Code, Name, Description, TechnicalSpecs, Application, Status,
-                               COALESCE(SearchCount, 0), COALESCE(Price, 0.0), COALESCE(Stock, 0), COALESCE(Unit, 'Unid.')
+                               COALESCE(SearchCount, 0), COALESCE(Price, 0.0), COALESCE(Stock, 0), COALESCE(Unit, 'Unid.'),
+                               COALESCE(SubstituteCode, ''), COALESCE(PriceUpdatedAt, '')
                         FROM ProductsCatalog
                         WHERE {string.Join(" OR ", whereClauses)}
                         ORDER BY CASE WHEN COALESCE(Price, 0) > 0 THEN 0 ELSE 1 END, SearchCount DESC
@@ -1893,8 +1925,212 @@ public class DatabaseService
     }
 
     /// <summary>
-    /// Telemetría de Demanda: Registra de forma asíncrona la consulta de los productos y familias
-    /// para auto-adaptar la prioridad de recomendación y proporcionar inteligencia de compras a la empresa.
+    /// Genera un UUID determinista seudonimizado por SHA-256 para cumplir con la LOPDP en telemetría y trazas.
+    /// </summary>
+    public static string GeneratePseudonymousUuid(string? customerNumber)
+    {
+        var digits = new string((customerNumber ?? string.Empty).Where(char.IsDigit).ToArray());
+        if (string.IsNullOrWhiteSpace(digits)) digits = "anon";
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"PowerElectriMK-LOPDP:{digits}"));
+        var bytes16 = new byte[16];
+        Array.Copy(hash, bytes16, 16);
+        return new Guid(bytes16).ToString();
+    }
+
+    private static string? MaskPhoneForAnalytics(string? customerNumber)
+    {
+        if (string.IsNullOrWhiteSpace(customerNumber)) return null;
+        var digits = new string(customerNumber.Where(char.IsDigit).ToArray());
+        if (digits.Length < 4) return "****";
+        return $"****{digits[^4..]}";
+    }
+
+    /// <summary>
+    /// Recupera una proforma por su código correlativo.
+    /// </summary>
+    public async Task<QuotationRecord?> GetQuotationByNumberAsync(string quoteNumber)
+    {
+        if (string.IsNullOrWhiteSpace(quoteNumber)) return null;
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT
+                    Id,
+                    COALESCE(QuoteNumber, ''),
+                    CustomerNumber,
+                    COALESCE(CustomerName, CustomerNumber),
+                    COALESCE(Status, 'draft'),
+                    COALESCE(ItemsJson, '[]'),
+                    COALESCE(Subtotal, 0),
+                    COALESCE(Discount, 0),
+                    COALESCE(IvaAmount, 0),
+                    TotalAmount,
+                    COALESCE(PaymentTerms, 'CONTADO'),
+                    COALESCE(DeliveryNote, ''),
+                    COALESCE(AdvisorName, 'Ing. Kely Pacalla'),
+                    COALESCE(ClientRuc, 'N/A'),
+                    COALESCE(ClientCity, 'GUAYAQUIL'),
+                    COALESCE(ClientAddress, 'N/A'),
+                    COALESCE(CreatedAt, '')
+                FROM Quotations
+                WHERE QuoteNumber = @QuoteNumber
+                ORDER BY Id DESC
+                LIMIT 1;
+            """;
+            cmd.Parameters.AddWithValue("@QuoteNumber", quoteNumber.Trim());
+            await using var reader = await cmd.ExecuteReaderAsync();
+            if (await reader.ReadAsync())
+            {
+                return new QuotationRecord(
+                    Id: reader.GetInt32(0),
+                    QuoteNumber: reader.GetString(1),
+                    CustomerNumber: reader.GetString(2),
+                    CustomerName: reader.GetString(3),
+                    Status: reader.GetString(4),
+                    ItemsJson: reader.GetString(5),
+                    Subtotal: reader.GetDouble(6),
+                    Discount: reader.GetDouble(7),
+                    IvaAmount: reader.GetDouble(8),
+                    TotalAmount: reader.GetDouble(9),
+                    PaymentTerms: reader.GetString(10),
+                    DeliveryNote: reader.GetString(11),
+                    AdvisorName: reader.GetString(12),
+                    ClientRuc: reader.GetString(13),
+                    ClientCity: reader.GetString(14),
+                    ClientAddress: reader.GetString(15),
+                    CreatedAt: reader.GetString(16)
+                );
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR PROFORMA GET] {ex.Message}");
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Lista las proformas pendientes de aprobación del asesor humano (global o por cliente).
+    /// </summary>
+    public async Task<List<QuotationRecord>> GetPendingApprovalQuotationsAsync(string? customerNumber = null, int limit = 20)
+    {
+        var list = new List<QuotationRecord>();
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT
+                    Id,
+                    COALESCE(QuoteNumber, ''),
+                    CustomerNumber,
+                    COALESCE(CustomerName, CustomerNumber),
+                    COALESCE(Status, 'pending_approval'),
+                    COALESCE(ItemsJson, '[]'),
+                    COALESCE(Subtotal, 0),
+                    COALESCE(Discount, 0),
+                    COALESCE(IvaAmount, 0),
+                    TotalAmount,
+                    COALESCE(PaymentTerms, 'CONTADO'),
+                    COALESCE(DeliveryNote, ''),
+                    COALESCE(AdvisorName, 'Ing. Kely Pacalla'),
+                    COALESCE(ClientRuc, 'N/A'),
+                    COALESCE(ClientCity, 'GUAYAQUIL'),
+                    COALESCE(ClientAddress, 'N/A'),
+                    COALESCE(CreatedAt, '')
+                FROM Quotations
+                WHERE Status = 'pending_approval'
+                  AND (@CustomerNumber = '' OR CustomerNumber = @CustomerNumber)
+                ORDER BY CreatedAt DESC, Id DESC
+                LIMIT @Limit;
+            """;
+            cmd.Parameters.AddWithValue("@CustomerNumber", (customerNumber ?? string.Empty).Trim());
+            cmd.Parameters.AddWithValue("@Limit", limit);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                list.Add(new QuotationRecord(
+                    Id: reader.GetInt32(0),
+                    QuoteNumber: reader.GetString(1),
+                    CustomerNumber: reader.GetString(2),
+                    CustomerName: reader.GetString(3),
+                    Status: reader.GetString(4),
+                    ItemsJson: reader.GetString(5),
+                    Subtotal: reader.GetDouble(6),
+                    Discount: reader.GetDouble(7),
+                    IvaAmount: reader.GetDouble(8),
+                    TotalAmount: reader.GetDouble(9),
+                    PaymentTerms: reader.GetString(10),
+                    DeliveryNote: reader.GetString(11),
+                    AdvisorName: reader.GetString(12),
+                    ClientRuc: reader.GetString(13),
+                    ClientCity: reader.GetString(14),
+                    ClientAddress: reader.GetString(15),
+                    CreatedAt: reader.GetString(16)
+                ));
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR PROFORMA PENDIENTES] {ex.Message}");
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Transiciona atómicamente el estado de una proforma (ej. pending_approval -> sent/rejected) para evitar envíos duplicados.
+    /// </summary>
+    public async Task<bool> TryTransitionQuotationStatusAsync(
+        string quoteNumber,
+        string expectedStatus,
+        string newStatus,
+        double? subtotal = null,
+        double? discount = null,
+        double? ivaAmount = null,
+        double? totalAmount = null,
+        string? advisorName = null,
+        string? deliveryNote = null)
+    {
+        if (string.IsNullOrWhiteSpace(quoteNumber)) return false;
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                UPDATE Quotations
+                SET Status = @NewStatus,
+                    Subtotal = COALESCE(@Subtotal, Subtotal),
+                    Discount = COALESCE(@Discount, Discount),
+                    IvaAmount = COALESCE(@IvaAmount, IvaAmount),
+                    TotalAmount = COALESCE(@TotalAmount, TotalAmount),
+                    AdvisorName = COALESCE(@AdvisorName, AdvisorName),
+                    DeliveryNote = COALESCE(@DeliveryNote, DeliveryNote)
+                WHERE QuoteNumber = @QuoteNumber
+                  AND Status = @ExpectedStatus;
+            """;
+            cmd.Parameters.AddWithValue("@NewStatus", newStatus);
+            cmd.Parameters.AddWithValue("@ExpectedStatus", expectedStatus);
+            cmd.Parameters.AddWithValue("@QuoteNumber", quoteNumber.Trim());
+            cmd.Parameters.AddWithValue("@Subtotal", subtotal.HasValue ? subtotal.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@Discount", discount.HasValue ? discount.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@IvaAmount", ivaAmount.HasValue ? ivaAmount.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@TotalAmount", totalAmount.HasValue ? totalAmount.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@AdvisorName", (object?)advisorName ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@DeliveryNote", (object?)deliveryNote ?? DBNull.Value);
+            var affected = await cmd.ExecuteNonQueryAsync();
+            return affected > 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR PROFORMA TRANSITION] {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Telemetría de Demanda (con seudonimización LOPDP): Registra de forma asíncrona la consulta de los productos y familias.
     /// </summary>
     public async Task RecordSearchTelemetryAsync(IEnumerable<ProductRecord> products, string queryTerm, string? customerNumber)
     {
@@ -1903,6 +2139,9 @@ public class DatabaseService
             await using var connection = new SqliteConnection(_connectionString);
             await connection.OpenAsync();
             await using var transaction = await connection.BeginTransactionAsync();
+
+            var customerUuid = GeneratePseudonymousUuid(customerNumber);
+            var maskedPhone = MaskPhoneForAnalytics(customerNumber);
 
             await using var updateCmd = connection.CreateCommand();
             updateCmd.Transaction = (SqliteTransaction)transaction;
@@ -1918,8 +2157,8 @@ public class DatabaseService
             await using var insertCmd = connection.CreateCommand();
             insertCmd.Transaction = (SqliteTransaction)transaction;
             insertCmd.CommandText = """
-                INSERT INTO ProductSearchAnalytics (ProductCode, Brand, Family, Series, QueryTerm, CustomerNumber)
-                VALUES (@ProductCode, @Brand, @Family, @Series, @QueryTerm, @CustomerNumber);
+                INSERT INTO ProductSearchAnalytics (ProductCode, Brand, Family, Series, QueryTerm, CustomerNumber, CustomerUuid)
+                VALUES (@ProductCode, @Brand, @Family, @Series, @QueryTerm, @CustomerNumber, @CustomerUuid);
             """;
             insertCmd.Parameters.Add("@ProductCode", SqliteType.Text);
             insertCmd.Parameters.Add("@Brand", SqliteType.Text);
@@ -1927,6 +2166,7 @@ public class DatabaseService
             insertCmd.Parameters.Add("@Series", SqliteType.Text);
             insertCmd.Parameters.Add("@QueryTerm", SqliteType.Text);
             insertCmd.Parameters.Add("@CustomerNumber", SqliteType.Text);
+            insertCmd.Parameters.Add("@CustomerUuid", SqliteType.Text);
             insertCmd.Prepare();
 
             foreach (var prod in products)
@@ -1939,7 +2179,8 @@ public class DatabaseService
                 insertCmd.Parameters["@Family"].Value = prod.Family;
                 insertCmd.Parameters["@Series"].Value = (object?)prod.Series ?? DBNull.Value;
                 insertCmd.Parameters["@QueryTerm"].Value = queryTerm;
-                insertCmd.Parameters["@CustomerNumber"].Value = (object?)customerNumber ?? DBNull.Value;
+                insertCmd.Parameters["@CustomerNumber"].Value = (object?)maskedPhone ?? DBNull.Value;
+                insertCmd.Parameters["@CustomerUuid"].Value = customerUuid;
                 await insertCmd.ExecuteNonQueryAsync();
             }
 
