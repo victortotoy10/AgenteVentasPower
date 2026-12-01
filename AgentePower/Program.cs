@@ -99,13 +99,13 @@ var regexQuoteIntent = new Regex(
     @"\b(cotiz(?:ar|aci[oó]n|aciones|enme|ame)|proforma(?:s|me|r)?|precio(?:s)?|cu[aá]nto\s+(?:cuesta|vale|sale)|valor\s+(?:unitario|total)|presupuesto|orden\s+de\s+compra|factur(?:a|aci[oó]n)|unidades|cantidad(?:es)?|stock|disponibilidad|tiempo\s+de\s+entrega)\b",
     RegexOptions.IgnoreCase | RegexOptions.Compiled);
 var regexFollowupData = new Regex(
-    @"(\b\d+\s*(?:unidad(?:es)?|piezas?|pzas?|mts?|metros?|rollos?|cajas?|equipos?|tablero(?:s)?)\b|\b(?:necesito\s+\d+|son\s+\d+|quiero\s+\d+|para\s+(?:la\s+)?empresa|mi\s+correo)\b|@[\w.-]+\.\w+|\b(?:guayaquil|quito|cuenca|manta|ambato|machala|santo\s+domingo|daule|samborond[oó]n|dur[aá]n|portoviejo|loja|riobamba|ibarra|ecuador|empresa|constructora|s\.a\.|c[ií]a|ltda|ruc)\b)",
+    @"(\b\d+\s*(?:unidad(?:es)?|piezas?|pzas?|mts?|metros?|rollos?|cajas?|equipos?|tablero(?:s)?)\b|\b(?:necesito\s+\d+|son\s+\d+|quiero\s+\d+|para\s+(?:la\s+)?empresa|a\s+nombre\s+de|mi\s+nombre|c[eé]dula|c\.i\.|mi\s+correo)\b|\b\d{10,13}\b|@[\w.-]+\.\w+|\b(?:guayaquil|quito|cuenca|manta|ambato|machala|santo\s+domingo|daule|samborond[oó]n|dur[aá]n|portoviejo|loja|riobamba|ibarra|ecuador|empresa|constructora|s\.a\.|c[ií]a|ltda|ruc)\b)",
     RegexOptions.IgnoreCase | RegexOptions.Compiled);
 var regexCloseChat = new Regex(
     @"^\s*(?:muchas\s+)?(?:gracias[,\s]+)?(?:cierra|cerrar(?:\s+(?:el\s+)?chat|\s+conversaci[oó]n)?|eso\s+es\s+todo|nada\s+m[aá]s|no\s+gracias|ya\s+no\s+necesito\s+nada(?:\s+m[aá]s)?|todo\s+listo\s+gracias|listo\s+gracias\s+cierra)[\s!?.,👍😊]*$",
     RegexOptions.IgnoreCase | RegexOptions.Compiled);
 var regexTrivialSkipRag = new Regex(
-    @"^\s*(?:hola|buen(?:os|as)\s+(?:d[ií]as|tardes|noches)|c[oó]mo\s+est[aá]n?|qu[eé]\s+tal|saludos|gracias|muchas\s+gracias|ok|okay|listo|perfecto|entendido|vale|bien|de\s+acuerdo|s[ií]|no|genial|excelente|ruc\s*:?\s*\d[\d\s-]*|a\s+nombre\s+de\b.*|mi\s+nombre\s+es\b.*)[\s!?.,😊👍]*$",
+    @"^\s*(?:hola|buen(?:os|as)\s+(?:d[ií]as|tardes|noches)|c[oó]mo\s+est[aá]n?|qu[eé]\s+tal|saludos|gracias|muchas\s+gracias|ok|okay|listo|perfecto|entendido|vale|bien|de\s+acuerdo|s[ií]|no|genial|excelente)[\s!?.,😊👍]*$",
     RegexOptions.IgnoreCase | RegexOptions.Compiled);
 var regexComplexThinking = new Regex(
     @"\b(equivalente|sustituto|reemplazo|compatible|compatibilidad|comparar|diferencia|vs\.?|versus|trif[aá]sic[oa]|monof[aá]sic[oa]|arranque|estrella|tri[aá]ngulo|tablero|diagrama|esquema|calcular|dimensionar|kw|hp|kva|440v|480v|media\s+tensi[oó]n|variador|plc|profinet|modbus|lista|listado|varios\s+productos|proforma\s+de\s+los)\b",
@@ -381,11 +381,12 @@ async Task<string> ConsultarGemini(
 
     try
     {
-        // 2. Buscar productos coincidentes en el Catálogo Multimarca (saltar en saludos/cortesía/metadatos cortos)
+        // 2. Buscar productos coincidentes en Catálogo + RAG Contextual sobre mensajes recientes del cliente
         var hasMedia = imageBytes != null && imageBytes.Length > 0;
         var hasDoc = !string.IsNullOrWhiteSpace(documentContext);
         List<ProductRecord> productos;
-        if (!hasMedia && !hasDoc && mensajeSanitizado.Trim().Length <= 45 && regexTrivialSkipRag.IsMatch(mensajeSanitizado.Trim()))
+        var trimmedSanitized = mensajeSanitizado.Trim();
+        if (!hasMedia && !hasDoc && trimmedSanitized.Length <= 45 && regexTrivialSkipRag.IsMatch(trimmedSanitized))
         {
             productos = [];
             Console.WriteLine($"[RAG SQLITE SKIP] '{numeroCliente}' -> saludo/cortesía");
@@ -394,6 +395,48 @@ async Task<string> ConsultarGemini(
         {
             var swSearch = Stopwatch.StartNew();
             productos = await dbService.SearchProductsAsync(mensajeSanitizado, limit: 5, customerNumber: numeroCliente);
+
+            if (!hasMedia && !hasDoc && historial.Count > 0 &&
+                (productos.Count == 0 ||
+                 !productos.Any(p => p.Price > 0.0) ||
+                 regexQuoteIntent.IsMatch(trimmedSanitized) ||
+                 regexFollowupData.IsMatch(trimmedSanitized) ||
+                 trimmedSanitized.Length <= 60))
+            {
+                var recentUserMsgs = historial
+                    .Where(h => h.Role == "user" && !h.Message.StartsWith("[Fotografía", StringComparison.OrdinalIgnoreCase) && !h.Message.StartsWith("[Nota de voz", StringComparison.OrdinalIgnoreCase))
+                    .TakeLast(3)
+                    .Select(h => h.Message.Trim())
+                    .Where(s => !string.IsNullOrWhiteSpace(s) && !regexTrivialSkipRag.IsMatch(s));
+
+                var historyQuery = string.Join(" ", recentUserMsgs);
+                if (!string.IsNullOrWhiteSpace(historyQuery))
+                {
+                    var histProducts = await dbService.SearchProductsAsync(historyQuery, limit: 5, customerNumber: null);
+                    var seenCodes = new HashSet<string>(productos.Select(p => p.Code), StringComparer.OrdinalIgnoreCase);
+                    int added = 0;
+                    foreach (var hp in histProducts)
+                    {
+                        if (seenCodes.Add(hp.Code))
+                        {
+                            productos.Add(hp);
+                            added++;
+                        }
+                    }
+                    if (productos.Count > 6)
+                    {
+                        productos = productos
+                            .OrderByDescending(p => p.Price > 0.0 ? 1 : 0)
+                            .Take(6)
+                            .ToList();
+                    }
+                    if (added > 0)
+                    {
+                        Console.WriteLine($"[RAG CONTEXTUAL] '{numeroCliente}' -> +{added} productos recuperados del historial");
+                    }
+                }
+            }
+
             swSearch.Stop();
             Console.WriteLine($"[RAG SQLITE] '{numeroCliente}' -> {productos.Count} resultados en {swSearch.ElapsedMilliseconds}ms");
         }
@@ -522,10 +565,15 @@ async Task<string> ConsultarGemini(
                - Si un producto en <catalogo_disponible> aparece marcado como `DESCONTINUADO`, infórmalo claramente y ofrece directamente su `SUSTITUTO OFICIAL` (nunca cotices códigos descontinuados).
                - Cuando consulten stock o cantidades, confirma la referencia disponible en catálogo y explica en una línea que el stock exacto depende de la bodega y cantidad requerida, haciendo una sola pregunta útil (ciudad/cantidad).
                - JAMÁS digas "no lo tengo en mi catálogo", "no aparece en mi base de datos" ni "no dispongo en nuestro stock actual".
-            7. PROFORMA PDF BORRADOR (CON VALIDACIÓN DEL ASESOR):
-               - Si piden cotizar/proformar ítems concretos vigentes que tienen `PVP Lista (sin IVA)` en <catalogo_disponible>, menciona brevemente el PVP referencial (+ IVA 15%), indica que ya generaste el borrador de la proforma para que nuestra asesora valide stock/descuentos y se la envíe enseguida (NUNCA digas "ya te envié el PDF"), y añade EXCLUSIVAMENTE en la última línea (sin mencionarlo ni explicarlo en el texto):
-                 [[PROFORMA_REF: CODIGO1=CANTIDAD1; CODIGO2=CANTIDAD2]]
-               - Si no hay precio listado o piden cantidades grandes/empresa, haz UNA sola pregunta corta de cierre ("¿Cuántas unidades necesitas y a nombre de qué empresa o ciudad emitimos la proforma?").
+            7. PROFORMA PDF BORRADOR EN 2 PASOS (CAMINO A - CON VALIDACIÓN DEL ASESOR):
+               - PASO 1 (PEDIR DATOS PRIMERO): Si el cliente solicita cotizar o proformar ítems vigentes que tienen `PVP Lista (sin IVA)` en <catalogo_disponible>, pero en <historial_reciente> y <user_message> AÚN FALTAN sus datos básicos (**Nombre o Empresa**, **Cédula/RUC** o **Ciudad**, y **Cantidad**):
+                 * Confirma el producto exacto, código y PVP referencial (+ IVA 15%), y pide en UNA sola pregunta corta los datos faltantes (*"Con gusto, ¿a qué nombre/empresa, cédula o RUC y ciudad emitimos tu proforma?"*).
+                 * ESTÁ PROHIBIDO emitir el marcador y PROHIBIDO decir "ya generé el borrador" mientras falten esos datos.
+               - PASO 2 (GENERAR BORRADOR COMPLETO): Cuando el cliente ya indicó **cantidad + nombre/empresa** (y cédula/RUC o ciudad si los dio) y los códigos con `PVP Lista` están en <catalogo_disponible>:
+                 * Confirma que ya pasaste el borrador completo a nuestra asesora para validar stock/descuentos y enviárselo enseguida.
+                 * Añade EXCLUSIVAMENTE en la última línea (sin mencionarlo ni explicarlo en el texto):
+                   [[PROFORMA_BORRADOR: ITEMS=CODIGO1=CANTIDAD1;CODIGO2=CANTIDAD2 | CLIENTE=Nombre o Empresa | RUC=CedulaORuc | CIUDAD=Ciudad]]
+               - SIN PRECIO EN CATÁLOGO (CAMINO B): Si el producto dice `Precio: Bajo consulta` o no aparece en <catalogo_disponible>, NUNCA emitas el marcador ni digas "ya generé el borrador"; pide cantidad + nombre/empresa + cédula/RUC + ciudad para que nuestra asesora prepare la proforma manualmente.
             8. FORMATO Y CONCISIÓN ESTRICTA DE WHATSAPP (MÁXIMO 2 PÁRRAFOS CORTOS):
                - Mantén cada respuesta en **máximo 2 párrafos cortos (~35-65 palabras total)** salvo listados técnicos de múltiples ítems/imágenes/PDFs.
                - Párrafo 1: dato directo del producto, referencia y precio/disponibilidad sin rodeos ni repetir lo ya dicho antes.
@@ -605,10 +653,14 @@ async Task<string> ConsultarGemini(
         // CAPA 5: Guardrail de Salida - Validar fuga de Canary Token y sanitizar enlaces Markdown
         var outputCheck = securityService.ValidateOutput(numeroCliente, respuestaBruta, canaryToken);
         var respuestaFinal = outputCheck.CleanText;
-        var respuestaSinTag = Regex.Replace(respuestaFinal, @"\[\[PROFORMA_REF:[^\]]*\]\]", string.Empty, RegexOptions.IgnoreCase).Trim();
+        var hasProformaTag = Regex.IsMatch(respuestaFinal, @"\[\[(?:PROFORMA_BORRADOR|PROFORMA_REF):\s*[^\]]+\]\]", RegexOptions.IgnoreCase);
+        var respuestaSinTag = Regex.Replace(respuestaFinal, @"\[\[(?:PROFORMA_BORRADOR|PROFORMA_REF):[^\]]*\]\]", string.Empty, RegexOptions.IgnoreCase).Trim();
 
         await dbService.SaveMessageAsync(numeroCliente, "user", msgHistorial, savedMediaUrl, savedMediaType);
-        await dbService.SaveMessageAsync(numeroCliente, "model", string.IsNullOrWhiteSpace(respuestaSinTag) ? respuestaFinal : respuestaSinTag);
+        if (!hasProformaTag)
+        {
+            await dbService.SaveMessageAsync(numeroCliente, "model", string.IsNullOrWhiteSpace(respuestaSinTag) ? respuestaFinal : respuestaSinTag);
+        }
 
         return respuestaFinal;
     }
@@ -1219,25 +1271,35 @@ async Task ProcessSingleMessageAsync(
         savedMediaType);
     var proformaService = app.Services.GetRequiredService<ProformaPdfService>();
 
-    var refMatch = Regex.Match(respuestaBrutaIa, @"\[\[PROFORMA_REF:\s*([^\]]+)\]\]", RegexOptions.IgnoreCase);
-    var respuestaCliente = Regex.Replace(respuestaBrutaIa, @"\[\[PROFORMA_REF:[^\]]*\]\]", string.Empty, RegexOptions.IgnoreCase).Trim();
+    var refMatch = Regex.Match(respuestaBrutaIa, @"\[\[(?:PROFORMA_BORRADOR|PROFORMA_REF):\s*([^\]]+)\]\]", RegexOptions.IgnoreCase);
+    var respuestaCliente = Regex.Replace(respuestaBrutaIa, @"\[\[(?:PROFORMA_BORRADOR|PROFORMA_REF):[^\]]*\]\]", string.Empty, RegexOptions.IgnoreCase).Trim();
     if (string.IsNullOrWhiteSpace(respuestaCliente))
     {
         respuestaCliente = "Con gusto generé el borrador de tu proforma. Nuestra asesora comercial valida disponibilidad y descuentos para enviártela enseguida.";
+    }
+
+    // 5b. Si el modelo incluyó marcador [[PROFORMA_BORRADOR:...]] / [[PROFORMA_REF:...]], generar PDF ANTES de responder (garantía anti-mentira)
+    string? createdDraftQuoteNo = null;
+    if (refMatch.Success && !esAsesora)
+    {
+        createdDraftQuoteNo = await TryCreatePendingProformaForApprovalAsync(state, refMatch.Groups[1].Value, dbService, proformaService);
+        if (string.IsNullOrWhiteSpace(createdDraftQuoteNo))
+        {
+            respuestaCliente = "Perfecto, ya registré tus datos y requerimiento. Nuestra asesora comercial valida la referencia y te envía la proforma formal enseguida.";
+        }
+        await dbService.SaveMessageAsync(numeroCliente, "model", respuestaCliente);
+    }
+    else if (refMatch.Success)
+    {
+        await dbService.SaveMessageAsync(numeroCliente, "model", respuestaCliente);
     }
 
     Console.WriteLine($"[RESPUESTA GEMINI] Para: {numeroCliente} - Respuesta: {respuestaCliente}");
     await EnviarMensajeWhatsApp(numeroCliente, respuestaCliente);
     await dbService.UpdateContactLastMessageAsync(numeroCliente, respuestaCliente, resetUnread: false);
 
-    // 5b. Si el modelo incluyó marcador [[PROFORMA_REF: COD=CANT; ...]], generar borrador PDF y enviarlo SOLO al asesor para aprobación
-    if (refMatch.Success && !esAsesora)
-    {
-        await TryCreatePendingProformaForApprovalAsync(state, refMatch.Groups[1].Value, dbService, proformaService);
-    }
-
-    // 6. Evaluar traspaso a la Ing. Kely (pausa + resumen + alerta)
-    if (!esAsesora)
+    // 6. Evaluar traspaso a la Ing. Kely (evitar alerta duplicada si ya se envió borrador PDF al asesor)
+    if (!esAsesora && string.IsNullOrWhiteSpace(createdDraftQuoteNo))
     {
         await EvaluarYNotificarHandoffAsync(
             state,
@@ -1611,7 +1673,40 @@ async Task NotificarAsesoraHandoffAsync(
     await EnviarMensajeWhatsApp(AdvisorWhatsAppNumber, textoAlerta);
 }
 
-async Task TryCreatePendingProformaForApprovalAsync(
+static (string ItemsSpec, string ClientName, string ClientRuc, string ClientCity) ParseProformaDraftSpec(string rawSpec, string defaultClientName)
+{
+    var itemsSpec = rawSpec.Trim();
+    var clientName = defaultClientName;
+    var clientRuc = "N/A";
+    var clientCity = "GUAYAQUIL";
+
+    if (rawSpec.Contains("ITEMS=", StringComparison.OrdinalIgnoreCase) || rawSpec.Contains('|'))
+    {
+        foreach (var part in rawSpec.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var kv = part.Split('=', 2, StringSplitOptions.TrimEntries);
+            if (kv.Length != 2) continue;
+            var key = kv[0].Trim().ToUpperInvariant();
+            var val = kv[1].Trim();
+            if (string.IsNullOrWhiteSpace(val) ||
+                val.Equals("N/A", StringComparison.OrdinalIgnoreCase) ||
+                val.Equals("POR DEFINIR", StringComparison.OrdinalIgnoreCase) ||
+                val == "-")
+            {
+                continue;
+            }
+
+            if (key == "ITEMS") itemsSpec = val;
+            else if (key == "CLIENTE") clientName = val;
+            else if (key == "RUC") clientRuc = val;
+            else if (key == "CIUDAD") clientCity = val.ToUpperInvariant();
+        }
+    }
+
+    return (itemsSpec, clientName, clientRuc, clientCity);
+}
+
+async Task<string?> TryCreatePendingProformaForApprovalAsync(
     ConversationState state,
     string rawSpec,
     DatabaseService dbService,
@@ -1619,8 +1714,10 @@ async Task TryCreatePendingProformaForApprovalAsync(
 {
     try
     {
+        var (itemsSpec, clientName, clientRuc, clientCity) = ParseProformaDraftSpec(rawSpec, state.Name);
+
         var parsedItems = new List<ProformaItemInput>();
-        foreach (var entry in rawSpec.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (var entry in itemsSpec.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             var kv = entry.Split('=', 2, StringSplitOptions.TrimEntries);
             if (kv.Length == 0 || string.IsNullOrWhiteSpace(kv[0])) continue;
@@ -1651,12 +1748,14 @@ async Task TryCreatePendingProformaForApprovalAsync(
             ));
         }
 
-        if (parsedItems.Count == 0) return;
+        if (parsedItems.Count == 0) return null;
 
         var req = new ProformaRequest(
             CustomerNumber: state.CustomerNumber,
-            CustomerName: state.Name,
+            CustomerName: clientName,
             Items: parsedItems,
+            ClientRuc: clientRuc,
+            ClientCity: clientCity,
             DeliveryNote: "BORRADOR PENDIENTE DE APROBACIÓN - VALIDAR STOCK Y DESCUENTO",
             Warranty: "12 MESES",
             PaymentTerms: "CONTADO / POR DEFINIR",
@@ -1675,14 +1774,14 @@ async Task TryCreatePendingProformaForApprovalAsync(
 
         if (!string.IsNullOrWhiteSpace(AdvisorWhatsAppNumber))
         {
-            var caption = $"📋 *Proforma Borrador No. {result.QuoteNumber}* ({state.Name})\nTotal PVP ref. (incl. IVA 15%): *${result.Totals.Total:0.00} USD*\n⚠️ _NO enviada al cliente todavía._";
+            var caption = $"📋 *Proforma Borrador No. {result.QuoteNumber}* ({clientName})\nTotal PVP ref. (incl. IVA 15%): *${result.Totals.Total:0.00} USD*\n⚠️ _NO enviada al cliente todavía._";
             await EnviarDocumentoWhatsAppAsync(AdvisorWhatsAppNumber, result.PdfBytes, result.FileName, caption);
 
             var itemsSummary = string.Join("\n", parsedItems.Take(5).Select(i => $"• `{i.Code}` x {i.Quantity:0.##} ({i.Unit})"));
             var link = $"{CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}";
             var advisorPrompt = $"""
                 📝 *Aprobar Proforma #{result.QuoteNumber}*
-                • *Cliente:* {state.Name} (`{state.CustomerNumber}`)
+                • *Cliente:* {clientName} (`{state.CustomerNumber}`) | *RUC/CI:* {clientRuc} | *Ciudad:* {clientCity}
                 • *Total PVP:* ${result.Totals.Total:0.00} USD (incl. IVA 15%)
                 {itemsSummary}
 
@@ -1695,11 +1794,13 @@ async Task TryCreatePendingProformaForApprovalAsync(
             await EnviarMensajeWhatsApp(AdvisorWhatsAppNumber, advisorPrompt);
         }
 
-        Console.WriteLine($"[PROFORMA BORRADOR] #{result.QuoteNumber} creada para {state.CustomerNumber} y enviada a revisión del asesor.");
+        Console.WriteLine($"[PROFORMA BORRADOR] #{result.QuoteNumber} creada para {state.CustomerNumber} ({clientName}) y enviada a revisión del asesor.");
+        return result.QuoteNumber;
     }
     catch (Exception ex)
     {
         Console.WriteLine($"[AVISO PROFORMA BORRADOR] No se pudo generar borrador: {ex.Message}");
+        return null;
     }
 }
 

@@ -658,8 +658,9 @@ public class DatabaseService
     {
         "hola", "buenos", "buenas", "dias", "tardes", "noches", "saludos", "estimado", "estimados",
         "amigo", "amigos", "por", "favor", "tiene", "tienen", "tendran", "necesito", "busco", "requiero",
-        "quisiera", "cotizar", "precio", "costo", "para", "como", "esta", "estas", "este", "estos",
-        "unas", "unos", "una", "uno", "que", "con", "del", "los", "las", "les", "mas", "menos"
+        "quisiera", "cotizar", "cotizacion", "proforma", "dame", "quiero", "solo", "nada", "metros", "unidades",
+        "precio", "costo", "para", "como", "esta", "estas", "este", "estos", "unas", "unos", "una", "uno",
+        "que", "con", "del", "los", "las", "les", "mas", "menos", "hay", "stock", "hazme", "hasme"
     };
 
     private static readonly Dictionary<string, string[]> SearchSynonyms = new(StringComparer.OrdinalIgnoreCase)
@@ -1199,7 +1200,15 @@ public class DatabaseService
         { "cl04", ["cl00", "cl01", "cl02", "ge", "contactor"] },
         { "ck75", ["ck", "cl", "ge", "contactor", "potencia"] },
         { "mc0", ["ge", "minicontactor", "mc0a", "contactor"] },
-        { "nmv", ["ge", "rele", "electronico", "temporizador", "voltaje"] }
+        { "nmv", ["ge", "rele", "electronico", "temporizador", "voltaje"] },
+
+        // Conductores Aluminio Desnudo / ACSR y variaciones frecuentes de escritura
+        { "desm", ["desn", "desnudo", "acsr", "alum", "aluminio", "cable"] },
+        { "desn", ["desnudo", "acsr", "alum", "aluminio", "cable"] },
+        { "desnudo", ["desn", "acsr", "alum", "aluminio", "cable"] },
+        { "acsr", ["alum", "aluminio", "desn", "desnudo", "cable", "acar"] },
+        { "alum", ["aluminio", "desn", "acsr", "acar", "cable"] },
+        { "gemelo", ["cable", "conductor", "cord", "2x14", "2x12", "awg"] }
     };
 
     /// <summary>
@@ -1231,18 +1240,31 @@ public class DatabaseService
             await using var connection = new SqliteConnection(_connectionString);
             await connection.OpenAsync();
 
-            // 2. Extraer términos significativos filtrando stopwords y expandiendo sinónimos
-            var rawTokens = cleanQuery
-                .Split(new[] { ' ', ',', '.', ';', '?', '!', '(', ')', '"', '\'', '-', '/', '\\' }, StringSplitOptions.RemoveEmptyEntries)
+            // 2. Extraer términos significativos filtrando stopwords, limpiando símbolos (#, .) y expandiendo sinónimos
+            var splitSeparators = new[] { ' ', ',', '.', ';', '?', '!', '(', ')', '"', '\'', '-', '/', '\\', '#', ':', '+' };
+            var cleanedPieces = cleanQuery
+                .Split(splitSeparators, StringSplitOptions.RemoveEmptyEntries)
+                .Select(w => new string(w.Where(ch => char.IsLetterOrDigit(ch)).ToArray()))
+                .Where(w => !string.IsNullOrWhiteSpace(w))
+                .ToList();
+
+            var rawTokens = cleanedPieces
                 .Where(w => w.Length >= 2 && !SearchStopWords.Contains(w))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
                 .Take(8)
+                .ToList();
+
+            var scoringTokens = cleanedPieces
+                .Where(w => !SearchStopWords.Contains(w) && (w.Length >= 2 || char.IsDigit(w[0])))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(10)
                 .ToList();
 
             if (rawTokens.Count == 0)
             {
-                rawTokens = cleanQuery
-                    .Split(new[] { ' ', ',', '.', ';', '?', '!' }, StringSplitOptions.RemoveEmptyEntries)
+                rawTokens = cleanedPieces
                     .Where(w => w.Length >= 2)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
                     .Take(4)
                     .ToList();
             }
@@ -1254,19 +1276,23 @@ public class DatabaseService
             {
                 if (SearchSynonyms.TryGetValue(token, out var syns))
                 {
-                    var synTerms = syns.Select(s => s.Contains('-') || s.Contains(' ') ? $"\"{s}\"" : $"{s}*").ToList();
-                    var formattedToken = token.Contains('-') || token.Contains(' ') ? $"\"{token}\"" : $"{token}*";
-                    synTerms.Insert(0, formattedToken);
+                    var synTerms = syns
+                        .Select(s => new string(s.Where(ch => char.IsLetterOrDigit(ch) || ch == '-').ToArray()))
+                        .Where(s => s.Length >= 2)
+                        .Select(s => s.Contains('-') ? $"\"{s}\"" : $"{s}*")
+                        .ToList();
+                    synTerms.Insert(0, $"{token}*");
                     ftsTokens.Add($"({string.Join(" OR ", synTerms)})");
                 }
                 else
                 {
-                    ftsTokens.Add(token.Contains('-') || token.Contains(' ') ? $"\"{token}\"" : $"{token}*");
+                    ftsTokens.Add($"{token}*");
                 }
             }
 
-            // Ensamblar consulta FTS5 con operador OR y ponderación de ranking BM25 + Telemetría de Demanda
+            // Ensamblar consulta FTS5 con operador OR, traer un pool amplio y priorizar coincidencia múltiple + ítems cotizables (Price > 0)
             var ftsMatchQuery = string.Join(" OR ", ftsTokens);
+            var candidatePool = new List<ProductRecord>();
 
             try
             {
@@ -1279,16 +1305,16 @@ public class DatabaseService
                     JOIN ProductsCatalog p ON p.Id = f.rowid
                     WHERE Products_FTS MATCH @FtsQuery
                     ORDER BY rank ASC, CASE WHEN COALESCE(p.Price, 0) > 0 THEN 0 ELSE 1 END, p.SearchCount DESC
-                    LIMIT @Limit;
+                    LIMIT @FetchLimit;
                 """;
                 cmd.Parameters.AddWithValue("@FtsQuery", ftsMatchQuery);
-                cmd.Parameters.AddWithValue("@Limit", limit);
+                cmd.Parameters.AddWithValue("@FetchLimit", Math.Max(limit * 5, 25));
                 cmd.Prepare();
 
                 await using var reader = await cmd.ExecuteReaderAsync();
                 while (await reader.ReadAsync())
                 {
-                    results.Add(ReadProductRecord(reader));
+                    candidatePool.Add(ReadProductRecord(reader));
                 }
             }
             catch (Exception ftsEx)
@@ -1303,14 +1329,42 @@ public class DatabaseService
                 catch { }
             }
 
+            if (candidatePool.Count > 0)
+            {
+                int ScoreCandidate(ProductRecord p)
+                {
+                    var haystack = $"{p.Code} {p.Name} {p.Brand} {p.Series} {p.Family}".ToLowerInvariant();
+                    int score = 0;
+                    foreach (var tok in scoringTokens)
+                    {
+                        var t = tok.ToLowerInvariant();
+                        if (haystack.Contains(t, StringComparison.Ordinal))
+                        {
+                            score += t.Length >= 3 ? 3 : 2;
+                        }
+                        else if (SearchSynonyms.TryGetValue(t, out var syns) &&
+                                 syns.Any(s => haystack.Contains(s.ToLowerInvariant(), StringComparison.Ordinal)))
+                        {
+                            score += 2;
+                        }
+                    }
+                    return score;
+                }
+
+                results = candidatePool
+                    .Select((p, idx) => new { Product = p, Score = ScoreCandidate(p), HasPrice = p.Price > 0.0 ? 1 : 0, Index = idx })
+                    .OrderByDescending(x => x.Score)
+                    .ThenByDescending(x => x.HasPrice)
+                    .ThenBy(x => x.Index)
+                    .Take(limit)
+                    .Select(x => x.Product)
+                    .ToList();
+            }
+
             // 3. Fallback Seguro: Si FTS5 no devolvió coincidencias o falló, hacemos un escaneo de índice LIKE
             if (results.Count == 0)
             {
-                var fallbackWords = cleanQuery
-                    .Split(new[] { ' ', ',', ';' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Where(w => w.Length >= 3 && !SearchStopWords.Contains(w))
-                    .Take(4)
-                    .ToList();
+                var fallbackWords = rawTokens.Where(w => w.Length >= 3).Take(4).ToList();
 
                 if (fallbackWords.Count > 0)
                 {
