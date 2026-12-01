@@ -43,7 +43,10 @@ public record ProductRecord(
     string TechnicalSpecs,
     string Application,
     string Status = "Disponible",
-    int SearchCount = 0
+    int SearchCount = 0,
+    double Price = 0.0,
+    int Stock = 0,
+    string Unit = "Unid."
 )
 {
     // Propiedad de compatibilidad con código previo si es requerida
@@ -223,6 +226,9 @@ public class DatabaseService
 
         foreach (var alterSql in new[]
         {
+            "ALTER TABLE ProductsCatalog ADD COLUMN Price REAL DEFAULT 0.0;",
+            "ALTER TABLE ProductsCatalog ADD COLUMN Stock INTEGER DEFAULT 0;",
+            "ALTER TABLE ProductsCatalog ADD COLUMN Unit TEXT DEFAULT 'Unid.';",
             "ALTER TABLE ConversationSettings ADD COLUMN HandoffReason TEXT;",
             "ALTER TABLE ConversationSettings ADD COLUMN LastNotifiedAt DATETIME;"
         })
@@ -232,6 +238,55 @@ public class DatabaseService
                 using var alterHandoff = connection.CreateCommand();
                 alterHandoff.CommandText = alterSql;
                 alterHandoff.ExecuteNonQuery();
+            }
+            catch { }
+        }
+
+        using var quoteSchemaCmd = connection.CreateCommand();
+        quoteSchemaCmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS Quotations (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                CustomerNumber TEXT NOT NULL,
+                CustomerName TEXT,
+                TotalAmount REAL NOT NULL,
+                Status TEXT DEFAULT 'draft',
+                ItemsJson TEXT NOT NULL,
+                QuoteNumber TEXT,
+                Subtotal REAL DEFAULT 0,
+                Discount REAL DEFAULT 0,
+                IvaAmount REAL DEFAULT 0,
+                PaymentTerms TEXT,
+                DeliveryNote TEXT,
+                AdvisorName TEXT,
+                PdfPath TEXT,
+                ClientRuc TEXT,
+                ClientCity TEXT,
+                ClientAddress TEXT,
+                CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+        """;
+        quoteSchemaCmd.ExecuteNonQuery();
+
+        foreach (var alterQuoteSql in new[]
+        {
+            "ALTER TABLE Quotations ADD COLUMN QuoteNumber TEXT;",
+            "ALTER TABLE Quotations ADD COLUMN Subtotal REAL DEFAULT 0;",
+            "ALTER TABLE Quotations ADD COLUMN Discount REAL DEFAULT 0;",
+            "ALTER TABLE Quotations ADD COLUMN IvaAmount REAL DEFAULT 0;",
+            "ALTER TABLE Quotations ADD COLUMN PaymentTerms TEXT;",
+            "ALTER TABLE Quotations ADD COLUMN DeliveryNote TEXT;",
+            "ALTER TABLE Quotations ADD COLUMN AdvisorName TEXT;",
+            "ALTER TABLE Quotations ADD COLUMN PdfPath TEXT;",
+            "ALTER TABLE Quotations ADD COLUMN ClientRuc TEXT;",
+            "ALTER TABLE Quotations ADD COLUMN ClientCity TEXT;",
+            "ALTER TABLE Quotations ADD COLUMN ClientAddress TEXT;"
+        })
+        {
+            try
+            {
+                using var alterQuote = connection.CreateCommand();
+                alterQuote.CommandText = alterQuoteSql;
+                alterQuote.ExecuteNonQuery();
             }
             catch { }
         }
@@ -494,6 +549,23 @@ public class DatabaseService
         transaction.Commit();
     }
 
+    private static ProductRecord ReadProductRecord(SqliteDataReader reader) => new(
+        Brand: reader.GetString(0),
+        BusinessLine: reader.GetString(1),
+        Family: reader.GetString(2),
+        Series: reader.IsDBNull(3) ? "" : reader.GetString(3),
+        Code: reader.GetString(4),
+        Name: reader.GetString(5),
+        Description: reader.IsDBNull(6) ? "" : reader.GetString(6),
+        TechnicalSpecs: reader.IsDBNull(7) ? "{}" : reader.GetString(7),
+        Application: reader.IsDBNull(8) ? "" : reader.GetString(8),
+        Status: reader.IsDBNull(9) ? "Disponible" : reader.GetString(9),
+        SearchCount: reader.IsDBNull(10) ? 0 : reader.GetInt32(10),
+        Price: reader.IsDBNull(11) ? 0.0 : reader.GetDouble(11),
+        Stock: reader.IsDBNull(12) ? 0 : reader.GetInt32(12),
+        Unit: reader.IsDBNull(13) ? "Unid." : reader.GetString(13)
+    );
+
     /// <summary>
     /// Búsqueda de alta velocidad por Código Exacto (B-Tree Seek en < 0.5 ms para Compras).
     /// </summary>
@@ -504,40 +576,44 @@ public class DatabaseService
         var cleanCode = code.Trim().ToUpperInvariant();
         try
         {
-            await using var connection = new SqliteConnection(_connectionString);
-            await connection.OpenAsync();
+            await using var connection = await OpenConnectionAsync();
 
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
-                SELECT Brand, BusinessLine, Family, Series, Code, Name, Description, TechnicalSpecs, Application, Status, COALESCE(SearchCount, 0)
+                SELECT Brand, BusinessLine, Family, Series, Code, Name, Description, TechnicalSpecs, Application, Status,
+                       COALESCE(SearchCount, 0), COALESCE(Price, 0.0), COALESCE(Stock, 0), COALESCE(Unit, 'Unid.')
                 FROM ProductsCatalog
                 WHERE UPPER(Code) = @Code
                 LIMIT 1;
             """;
             cmd.Parameters.AddWithValue("@Code", cleanCode);
-            cmd.Prepare(); // Precompilación en el motor VDBE
+            cmd.Prepare();
 
             await using var reader = await cmd.ExecuteReaderAsync();
             if (await reader.ReadAsync())
             {
-                return new ProductRecord(
-                    Brand: reader.GetString(0),
-                    BusinessLine: reader.GetString(1),
-                    Family: reader.GetString(2),
-                    Series: reader.IsDBNull(3) ? "" : reader.GetString(3),
-                    Code: reader.GetString(4),
-                    Name: reader.GetString(5),
-                    Description: reader.IsDBNull(6) ? "" : reader.GetString(6),
-                    TechnicalSpecs: reader.IsDBNull(7) ? "{}" : reader.GetString(7),
-                    Application: reader.IsDBNull(8) ? "" : reader.GetString(8),
-                    Status: reader.IsDBNull(9) ? "Disponible" : reader.GetString(9),
-                    SearchCount: reader.IsDBNull(10) ? 0 : reader.GetInt32(10)
-                );
+                return ReadProductRecord(reader);
             }
         }
         catch (Exception ex)
         {
             Console.WriteLine($"[ERROR DB CODE SEEK] Error al buscar por código {cleanCode}: {ex.Message}");
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Busca producto por código exacto con respaldo quitando prefijo PEMK-.
+    /// </summary>
+    public async Task<ProductRecord?> GetProductByCodeAsync(string code)
+    {
+        var hit = await GetProductByExactCodeAsync(code);
+        if (hit != null) return hit;
+
+        var clean = (code ?? "").Trim().ToUpperInvariant();
+        if (clean.StartsWith("PEMK-") && clean.Length > 5)
+        {
+            return await GetProductByExactCodeAsync(clean[5..]);
         }
         return null;
     }
@@ -1160,33 +1236,22 @@ public class DatabaseService
             {
                 await using var cmd = connection.CreateCommand();
                 cmd.CommandText = """
-                    SELECT p.Brand, p.BusinessLine, p.Family, p.Series, p.Code, p.Name, p.Description, p.TechnicalSpecs, p.Application, p.Status, COALESCE(p.SearchCount, 0)
+                    SELECT p.Brand, p.BusinessLine, p.Family, p.Series, p.Code, p.Name, p.Description, p.TechnicalSpecs, p.Application, p.Status,
+                           COALESCE(p.SearchCount, 0), COALESCE(p.Price, 0.0), COALESCE(p.Stock, 0), COALESCE(p.Unit, 'Unid.')
                     FROM Products_FTS f
                     JOIN ProductsCatalog p ON p.Id = f.rowid
                     WHERE Products_FTS MATCH @FtsQuery
-                    ORDER BY rank ASC, p.SearchCount DESC
+                    ORDER BY rank ASC, CASE WHEN COALESCE(p.Price, 0) > 0 THEN 0 ELSE 1 END, p.SearchCount DESC
                     LIMIT @Limit;
                 """;
                 cmd.Parameters.AddWithValue("@FtsQuery", ftsMatchQuery);
                 cmd.Parameters.AddWithValue("@Limit", limit);
-                cmd.Prepare(); // Plan precompilado (Prepared Statement)
+                cmd.Prepare();
 
                 await using var reader = await cmd.ExecuteReaderAsync();
                 while (await reader.ReadAsync())
                 {
-                    results.Add(new ProductRecord(
-                        Brand: reader.GetString(0),
-                        BusinessLine: reader.GetString(1),
-                        Family: reader.GetString(2),
-                        Series: reader.IsDBNull(3) ? "" : reader.GetString(3),
-                        Code: reader.GetString(4),
-                        Name: reader.GetString(5),
-                        Description: reader.IsDBNull(6) ? "" : reader.GetString(6),
-                        TechnicalSpecs: reader.IsDBNull(7) ? "{}" : reader.GetString(7),
-                        Application: reader.IsDBNull(8) ? "" : reader.GetString(8),
-                        Status: reader.IsDBNull(9) ? "Disponible" : reader.GetString(9),
-                        SearchCount: reader.IsDBNull(10) ? 0 : reader.GetInt32(10)
-                    ));
+                    results.Add(ReadProductRecord(reader));
                 }
             }
             catch (Exception ftsEx)
@@ -1223,10 +1288,11 @@ public class DatabaseService
                     }
 
                     fallbackCmd.CommandText = $"""
-                        SELECT Brand, BusinessLine, Family, Series, Code, Name, Description, TechnicalSpecs, Application, Status, COALESCE(SearchCount, 0)
+                        SELECT Brand, BusinessLine, Family, Series, Code, Name, Description, TechnicalSpecs, Application, Status,
+                               COALESCE(SearchCount, 0), COALESCE(Price, 0.0), COALESCE(Stock, 0), COALESCE(Unit, 'Unid.')
                         FROM ProductsCatalog
                         WHERE {string.Join(" OR ", whereClauses)}
-                        ORDER BY SearchCount DESC
+                        ORDER BY CASE WHEN COALESCE(Price, 0) > 0 THEN 0 ELSE 1 END, SearchCount DESC
                         LIMIT @Limit;
                     """;
                     fallbackCmd.Parameters.AddWithValue("@Limit", limit);
@@ -1235,19 +1301,7 @@ public class DatabaseService
                     await using var fbReader = await fallbackCmd.ExecuteReaderAsync();
                     while (await fbReader.ReadAsync())
                     {
-                        results.Add(new ProductRecord(
-                            Brand: fbReader.GetString(0),
-                            BusinessLine: fbReader.GetString(1),
-                            Family: fbReader.GetString(2),
-                            Series: fbReader.IsDBNull(3) ? "" : fbReader.GetString(3),
-                            Code: fbReader.GetString(4),
-                            Name: fbReader.GetString(5),
-                            Description: fbReader.IsDBNull(6) ? "" : fbReader.GetString(6),
-                            TechnicalSpecs: fbReader.IsDBNull(7) ? "{}" : fbReader.GetString(7),
-                            Application: fbReader.IsDBNull(8) ? "" : fbReader.GetString(8),
-                            Status: fbReader.IsDBNull(9) ? "Disponible" : fbReader.GetString(9),
-                            SearchCount: fbReader.IsDBNull(10) ? 0 : fbReader.GetInt32(10)
-                        ));
+                        results.Add(ReadProductRecord(fbReader));
                     }
                 }
             }
@@ -1594,6 +1648,87 @@ public class DatabaseService
         if (digits.StartsWith("0") && digits.Length == 10) return "593" + digits[1..];
         if (digits.Length == 9 && digits.StartsWith("9")) return "593" + digits;
         return digits;
+    }
+
+    /// <summary>
+    /// Registra una cotización / proforma en SQLite y genera su número correlativo YYYYMM000001.
+    /// </summary>
+    public async Task<(int Id, string QuoteNumber)> CreateQuotationRecordAsync(
+        string customerNumber,
+        string customerName,
+        string status,
+        string itemsJson,
+        double subtotal,
+        double discount,
+        double ivaAmount,
+        double totalAmount,
+        string paymentTerms,
+        string deliveryNote,
+        string advisorName,
+        string clientRuc,
+        string clientCity,
+        string clientAddress,
+        string? customQuoteNumber = null)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var tx = await connection.BeginTransactionAsync();
+
+            var prefix = DateTime.UtcNow.AddHours(-5).ToString("yyyyMM");
+            var quoteNumber = customQuoteNumber;
+            if (string.IsNullOrWhiteSpace(quoteNumber))
+            {
+                await using var nextCmd = connection.CreateCommand();
+                nextCmd.Transaction = (SqliteTransaction)tx;
+                nextCmd.CommandText = "SELECT COALESCE(MAX(Id), 0) + 1 FROM Quotations;";
+                var nextSeq = Convert.ToInt64(await nextCmd.ExecuteScalarAsync() ?? 1);
+                quoteNumber = $"{prefix}{nextSeq:D6}";
+            }
+
+            var pdfPath = $"proformas/Cotizacion_{quoteNumber}.pdf";
+            await using var insCmd = connection.CreateCommand();
+            insCmd.Transaction = (SqliteTransaction)tx;
+            insCmd.CommandText = """
+                INSERT INTO Quotations (
+                    CustomerNumber, CustomerName, TotalAmount, Status, ItemsJson,
+                    QuoteNumber, Subtotal, Discount, IvaAmount, PaymentTerms,
+                    DeliveryNote, AdvisorName, PdfPath, ClientRuc, ClientCity, ClientAddress, CreatedAt
+                )
+                VALUES (
+                    @CustomerNumber, @CustomerName, @TotalAmount, @Status, @ItemsJson,
+                    @QuoteNumber, @Subtotal, @Discount, @IvaAmount, @PaymentTerms,
+                    @DeliveryNote, @AdvisorName, @PdfPath, @ClientRuc, @ClientCity, @ClientAddress, CURRENT_TIMESTAMP
+                );
+                SELECT last_insert_rowid();
+            """;
+            insCmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
+            insCmd.Parameters.AddWithValue("@CustomerName", customerName);
+            insCmd.Parameters.AddWithValue("@TotalAmount", totalAmount);
+            insCmd.Parameters.AddWithValue("@Status", status);
+            insCmd.Parameters.AddWithValue("@ItemsJson", itemsJson);
+            insCmd.Parameters.AddWithValue("@QuoteNumber", quoteNumber);
+            insCmd.Parameters.AddWithValue("@Subtotal", subtotal);
+            insCmd.Parameters.AddWithValue("@Discount", discount);
+            insCmd.Parameters.AddWithValue("@IvaAmount", ivaAmount);
+            insCmd.Parameters.AddWithValue("@PaymentTerms", paymentTerms);
+            insCmd.Parameters.AddWithValue("@DeliveryNote", deliveryNote);
+            insCmd.Parameters.AddWithValue("@AdvisorName", advisorName);
+            insCmd.Parameters.AddWithValue("@PdfPath", pdfPath);
+            insCmd.Parameters.AddWithValue("@ClientRuc", clientRuc);
+            insCmd.Parameters.AddWithValue("@ClientCity", clientCity);
+            insCmd.Parameters.AddWithValue("@ClientAddress", clientAddress);
+
+            var id = Convert.ToInt32(await insCmd.ExecuteScalarAsync() ?? 0);
+            await tx.CommitAsync();
+            return (id, quoteNumber);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR PROFORMA DB] No se pudo registrar cotización: {ex.Message}");
+            var fallbackNo = DateTime.UtcNow.AddHours(-5).ToString("yyyyMMddHHmm");
+            return (0, fallbackNo);
+        }
     }
 
     /// <summary>
