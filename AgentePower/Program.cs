@@ -229,6 +229,7 @@ app.MapPost("/api/proforma/enviar", async (
     [FromBody] ProformaApiPayload body,
     QuotationApprovalService quotationService,
     IConversationStore conversationStore,
+    IQuotationStore quotationStore,
     IWhatsAppClient whatsAppClient,
     AgentOptions opts) =>
 {
@@ -239,14 +240,14 @@ app.MapPost("/api/proforma/enviar", async (
     var proformaReq = body.ToProformaRequest("sent");
     var result = await quotationService.CreateAndRenderAsync(proformaReq);
 
-    var caption = $"📄 *Cotización Power ElectriMK No. {result.QuoteNumber}*\nTotal: *${result.Totals.Total:0.00} USD* ({(proformaReq.IncludeIva ? "incl. IVA 15%" : "sin IVA")}).";
+    var caption = $"📄 *Cotización Power ElectriMK No. {result.QuoteNumber}*\nTotal: *${result.Totals.Total:0.00} USD* ({(proformaReq.IncludeIva ? "incl. IVA 15%" : "sin IVA")}).\nVigencia: _{proformaReq.ValidityDays} días_.";
     var sent = await whatsAppClient.SendDocumentAsync(proformaReq.CustomerNumber, result.PdfBytes, result.FileName, caption);
 
     var histMsg = $"[Proforma PDF #{result.QuoteNumber} enviada - Total: ${result.Totals.Total:0.00} USD]";
     await conversationStore.SaveMessageAsync(proformaReq.CustomerNumber, "agent", histMsg, mediaUrl: $"/api/proforma/{result.QuoteNumber}", mediaType: "application/pdf");
     await conversationStore.SetConversationStateAsync(proformaReq.CustomerNumber, botActive: false, priority: "high", stage: "negotiation");
     await conversationStore.UpdateContactLastMessageAsync(proformaReq.CustomerNumber, histMsg, resetUnread: true);
-    await conversationStore.UpdateContactDealValueAsync(proformaReq.CustomerNumber, result.Totals.Total);
+    await quotationStore.RecalculateOpenDealValueAsync(proformaReq.CustomerNumber);
 
     return Results.Ok(new
     {

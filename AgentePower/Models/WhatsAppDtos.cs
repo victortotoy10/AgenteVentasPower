@@ -121,7 +121,9 @@ public record ProformaApiPayload(
     [property: JsonPropertyName("deliveryNote")] string? DeliveryNote,
     [property: JsonPropertyName("warranty")] string? Warranty,
     [property: JsonPropertyName("paymentTerms")] string? PaymentTerms,
-    [property: JsonPropertyName("advisorName")] string? AdvisorName
+    [property: JsonPropertyName("advisorName")] string? AdvisorName,
+    [property: JsonPropertyName("validityDays")] int? ValidityDays = null,
+    [property: JsonPropertyName("parentQuoteNumber")] string? ParentQuoteNumber = null
 )
 {
     public ProformaRequest ToProformaRequest(string status) => new(
@@ -145,6 +147,8 @@ public record ProformaApiPayload(
         Warranty: string.IsNullOrWhiteSpace(Warranty) ? "12 MESES" : Warranty.Trim(),
         PaymentTerms: string.IsNullOrWhiteSpace(PaymentTerms) ? "CONTADO" : PaymentTerms.Trim(),
         AdvisorName: string.IsNullOrWhiteSpace(AdvisorName) ? "Ing. Kely Pacalla" : AdvisorName.Trim(),
-        Status: status
+        Status: status,
+        ValidityDays: ValidityDays is > 0 ? Math.Clamp(ValidityDays.Value, 1, 90) : 7,
+        ParentQuoteNumber: string.IsNullOrWhiteSpace(ParentQuoteNumber) ? null : ParentQuoteNumber.Trim()
     );
 }

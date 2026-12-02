@@ -58,10 +58,14 @@ public interface IQuotationStore
         string clientRuc,
         string clientCity,
         string clientAddress,
-        string? customQuoteNumber = null);
+        string? customQuoteNumber = null,
+        int validityDays = 7,
+        int? parentQuoteId = null,
+        int version = 1);
 
     Task<QuotationRecord?> GetQuotationByNumberAsync(string quoteNumber);
     Task<QuotationRecord?> GetLatestQuotationForCustomerAsync(string customerNumber);
+    Task<List<QuotationRecord>> GetRecentQuotationsForCustomerAsync(string customerNumber, int limit = 5);
     Task<List<QuotationRecord>> GetPendingApprovalQuotationsAsync(string? customerNumber = null, int limit = 20);
     Task<bool> TryTransitionQuotationStatusAsync(
         string quoteNumber,
@@ -72,8 +76,11 @@ public interface IQuotationStore
         double? ivaAmount = null,
         double? totalAmount = null,
         string? advisorName = null,
-        string? deliveryNote = null);
+        string? deliveryNote = null,
+        int? validityDays = null);
     Task UpdateQuotationOutcomeAsync(int quotationId, string newStatus, double? totalAmount = null, string? lostReason = null);
+    Task<int> ExpireOverdueQuotationsAsync();
+    Task<double> RecalculateOpenDealValueAsync(string customerNumber);
 }
 
 public interface IWhatsAppClient

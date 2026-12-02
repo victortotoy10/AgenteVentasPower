@@ -28,7 +28,10 @@ public record ProformaRequest(
     string Warranty = "12 MESES",
     string PaymentTerms = "CONTADO",
     string AdvisorName = "Ing. Kely Pacalla",
-    string Status = "sent"
+    string Status = "sent",
+    int ValidityDays = 7,
+    int Version = 1,
+    string? ParentQuoteNumber = null
 );
 
 public record ProformaTotals(
@@ -253,10 +256,17 @@ public class ProformaPdfService : IProformaPdfService
                         {
                             info.Spacing(4);
                             info.Item().PaddingBottom(4).Text("Información Adicional").Bold().FontSize(9.5f);
+                            var validDays = Math.Clamp(req.ValidityDays, 1, 90);
+                            var validUntilStr = DateTime.UtcNow.AddHours(-5).AddDays(validDays).ToString("dd/MM/yyyy");
                             AddPairRow(info, "Descripción:", string.IsNullOrWhiteSpace(req.DeliveryNote) ? "TIEMPO DE ENTREGA INMEDIATO" : req.DeliveryNote);
+                            AddPairRow(info, "Validez:", $"{validDays} DÍAS (HASTA {validUntilStr})");
                             AddPairRow(info, "Garantía:", string.IsNullOrWhiteSpace(req.Warranty) ? "12 MESES" : req.Warranty);
                             AddPairRow(info, "Forma de Pago:", string.IsNullOrWhiteSpace(req.PaymentTerms) ? "CONTADO" : req.PaymentTerms);
                             AddPairRow(info, "Usuario:", string.IsNullOrWhiteSpace(req.AdvisorName) ? "Ing. Kely Pacalla" : req.AdvisorName);
+                            if (req.Version > 1 && !string.IsNullOrWhiteSpace(req.ParentQuoteNumber))
+                            {
+                                AddPairRow(info, "Revisión:", $"v{req.Version} (reemplaza #{req.ParentQuoteNumber})");
+                            }
                         });
 
                         row.RelativeItem(1f).PaddingLeft(6).Table(totTable =>

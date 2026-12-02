@@ -34,8 +34,9 @@ public sealed class GeminiAiAgentService(
 
         var historial = await conversationStore.GetRecentHistoryAsync(customerNumber, limit: 12);
         var esConversacionEnCurso = historial.Count > 0;
+        await quotationStore.ExpireOverdueQuotationsAsync();
         var state = await conversationStore.GetConversationStateAsync(customerNumber);
-        var latestQuote = await quotationStore.GetLatestQuotationForCustomerAsync(customerNumber);
+        var recentQuotes = await quotationStore.GetRecentQuotationsForCustomerAsync(customerNumber, limit: 4);
 
         var inputCheck = securityService.ValidateInput(customerNumber, customerText);
         if (!inputCheck.IsSafe)
@@ -72,7 +73,7 @@ public sealed class GeminiAiAgentService(
             }
 
             var canaryToken = securityService.GenerateCanaryToken();
-            var promptCompleto = BuildGroundedUserPrompt(productos, historial, extractedDocumentText, mensajeSanitizado, state, latestQuote);
+            var promptCompleto = BuildGroundedUserPrompt(productos, historial, extractedDocumentText, mensajeSanitizado, state, recentQuotes);
             var hardenedSystemInstruction = BuildSystemInstruction(esConversacionEnCurso, esImagenVisual, hasDoc, mediaMimeType, canaryToken);
 
             var useThinking = options.ShouldUseThinkingMode(mensajeSanitizado, hasMedia, hasDoc);
@@ -257,7 +258,7 @@ public sealed class GeminiAiAgentService(
         string? documentContext,
         string sanitizedMessage,
         ConversationState? state = null,
-        QuotationRecord? latestQuote = null)
+        List<QuotationRecord>? recentQuotes = null)
     {
         static string TruncateField(string? value, int maxLen)
         {
@@ -267,17 +268,29 @@ public sealed class GeminiAiAgentService(
         }
 
         var sb = new StringBuilder();
+        var quotes = recentQuotes ?? [];
 
         if (state != null && (!string.Equals(state.Stage, "lead", StringComparison.OrdinalIgnoreCase) ||
                               !string.IsNullOrWhiteSpace(state.InternalNotes) ||
-                              latestQuote != null))
+                              quotes.Count > 0))
         {
             var usCulture = CultureInfo.GetCultureInfo("en-US");
             sb.AppendLine("<contexto_crm>");
-            sb.AppendLine($"Etapa embudo: {state.Stage} | Valor estimado: ${state.DealValue.ToString("0.00", usCulture)} USD");
-            if (latestQuote != null)
+            sb.AppendLine($"Etapa embudo: {state.Stage} | Valor estimado abierto: ${state.DealValue.ToString("0.00", usCulture)} USD");
+            foreach (var q in quotes)
             {
-                sb.AppendLine($"Última proforma: #{latestQuote.QuoteNumber} | Estado: {latestQuote.Status} | Total: ${latestQuote.TotalAmount.ToString("0.00", usCulture)} USD");
+                var statusLabel = q.Status.ToLowerInvariant() switch
+                {
+                    "sent" => string.IsNullOrWhiteSpace(q.ValidUntil) ? "VIGENTE (enviada)" : $"VIGENTE hasta {q.ValidUntil}",
+                    "pending_approval" => "BORRADOR por aprobar",
+                    "expired" => $"VENCIDA (perdió vigencia el {q.ValidUntil}) — NO confirmar precios antiguos sin revalidar",
+                    "superseded" => "REEMPLAZADA por versión más reciente",
+                    "won" => "GANADA (cerrada)",
+                    "lost" => "PERDIDA",
+                    "rejected" => "DESCARTADA",
+                    _ => q.Status
+                };
+                sb.AppendLine($"Proforma #{q.QuoteNumber} (v{q.Version}) | Estado: {statusLabel} | Total: ${q.TotalAmount.ToString("0.00", usCulture)} USD");
             }
             if (!string.IsNullOrWhiteSpace(state.InternalNotes))
             {
@@ -359,6 +372,7 @@ public sealed class GeminiAiAgentService(
             - YA ESTÁS CHATEANDO CON ESTE CLIENTE (revisa <historial_reciente> y <contexto_crm>).
             - PROHIBIDO volver a presentarte o repetir explicaciones, especificaciones técnicas o nombres de marcas ya dichos en el historial.
             - Si hubo un mensaje previo de "Asesora humana (Ing. Kely)" o datos en <contexto_crm> (proforma emitida, etapa o notas), respétalos sin contradecir lo acordado ni volver a pedir datos ya registrados.
+            - Si una proforma figura como `VENCIDA` en <contexto_crm>, aclara con amabilidad que su vigencia expiró y ofrece revalidar precios y stock actuales para emitir una versión actualizada.
             - Responde directo al punto con tono cercano, natural y breve (estilo WhatsApp real).
             """
             : """
@@ -543,8 +557,9 @@ public sealed class GeminiAiAgentService(
                 return ("no_api_key", null);
             }
 
+            await quotationStore.ExpireOverdueQuotationsAsync();
             var state = await conversationStore.GetConversationStateAsync(customerNumber);
-            var latestQuote = await quotationStore.GetLatestQuotationForCustomerAsync(customerNumber);
+            var recentQuotes = await quotationStore.GetRecentQuotationsForCustomerAsync(customerNumber, limit: 4);
 
             var querySource = string.Join(" ", historial
                 .Where(h => h.Role == "user" &&
@@ -567,7 +582,7 @@ public sealed class GeminiAiAgentService(
                     ? "[SISTEMA INTERNO: Acabas de retomar el control tras intervención de la asesora humana. Analiza <historial_reciente> y <contexto_crm> para decidir si debes impulsar el cierre de la proforma/compra, responder una duda pendiente, cerrar el chat cordialmente si ya finalizó o no escribir si no aplica.]"
                     : lastMsg.Message,
                 state,
-                latestQuote);
+                recentQuotes);
 
             var resumeSystemPrompt = $"""
                 Eres el Asesor Virtual Comercial de *Power ElectriMK* (Guayaquil, Ecuador). Acabas de retomar una conversación que estuvo atendida por la asesora humana (Ing. Kely Pacalla).

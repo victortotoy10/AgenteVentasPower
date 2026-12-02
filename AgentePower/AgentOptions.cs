@@ -25,6 +25,12 @@ public sealed class AgentOptions
         ? parsedInactivityMin
         : 10;
 
+    public int ProformaValidityDays { get; } = int.TryParse(
+        Environment.GetEnvironmentVariable("PROFORMA_VALIDITY_DAYS"),
+        out var parsedValidityDays) && parsedValidityDays > 0
+        ? Math.Clamp(parsedValidityDays, 1, 90)
+        : 7;
+
     public string AdvisorWhatsAppNumber { get; } = NormalizeEcuadorPhone(
         Environment.GetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER") ?? "593998089908");
     public string AdvisorTemplateName { get; } = (Environment.GetEnvironmentVariable("ADVISOR_TEMPLATE_NAME") ?? "").Trim();

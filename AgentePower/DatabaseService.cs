@@ -25,7 +25,11 @@ public record QuotationRecord(
     string ClientRuc,
     string ClientCity,
     string ClientAddress,
-    string CreatedAt
+    string CreatedAt,
+    int ValidityDays = 7,
+    string ValidUntil = "",
+    int? ParentQuoteId = null,
+    int Version = 1
 );
 
 public record ConversationState(
@@ -318,7 +322,11 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             "ALTER TABLE Quotations ADD COLUMN ClientCity TEXT;",
             "ALTER TABLE Quotations ADD COLUMN ClientAddress TEXT;",
             "ALTER TABLE Quotations ADD COLUMN ClosedAt DATETIME;",
-            "ALTER TABLE Quotations ADD COLUMN LostReason TEXT;"
+            "ALTER TABLE Quotations ADD COLUMN LostReason TEXT;",
+            "ALTER TABLE Quotations ADD COLUMN ValidityDays INTEGER DEFAULT 7;",
+            "ALTER TABLE Quotations ADD COLUMN ValidUntil DATETIME;",
+            "ALTER TABLE Quotations ADD COLUMN ParentQuoteId INTEGER;",
+            "ALTER TABLE Quotations ADD COLUMN Version INTEGER DEFAULT 1;"
         })
         {
             try
@@ -329,6 +337,20 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             }
             catch { }
         }
+
+        try
+        {
+            using var backfillCmd = connection.CreateCommand();
+            backfillCmd.CommandText = """
+                UPDATE Quotations
+                SET ValidityDays = COALESCE(ValidityDays, 7),
+                    Version = COALESCE(Version, 1),
+                    ValidUntil = COALESCE(ValidUntil, datetime(COALESCE(CreatedAt, CURRENT_TIMESTAMP), '+' || CAST(COALESCE(ValidityDays, 7) AS TEXT) || ' days'))
+                WHERE ValidUntil IS NULL OR ValidityDays IS NULL OR Version IS NULL;
+            """;
+            backfillCmd.ExecuteNonQuery();
+        }
+        catch { }
 
         // 5. Sembrar catálogo inicial verificado de las 6 líneas clave
         SeedCatalogIfEmpty(connection);
@@ -1225,7 +1247,10 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         string clientRuc,
         string clientCity,
         string clientAddress,
-        string? customQuoteNumber = null)
+        string? customQuoteNumber = null,
+        int validityDays = 7,
+        int? parentQuoteId = null,
+        int version = 1)
     {
         try
         {
@@ -1243,6 +1268,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 quoteNumber = $"{prefix}{nextSeq:D6}";
             }
 
+            var safeValidityDays = Math.Clamp(validityDays, 1, 90);
+            var safeVersion = Math.Max(1, version);
             var pdfPath = $"proformas/Cotizacion_{quoteNumber}.pdf";
             await using var insCmd = connection.CreateCommand();
             insCmd.Transaction = (SqliteTransaction)tx;
@@ -1250,12 +1277,14 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 INSERT INTO Quotations (
                     CustomerNumber, CustomerName, TotalAmount, Status, ItemsJson,
                     QuoteNumber, Subtotal, Discount, IvaAmount, PaymentTerms,
-                    DeliveryNote, AdvisorName, PdfPath, ClientRuc, ClientCity, ClientAddress, CreatedAt
+                    DeliveryNote, AdvisorName, PdfPath, ClientRuc, ClientCity, ClientAddress,
+                    ValidityDays, ValidUntil, ParentQuoteId, Version, CreatedAt
                 )
                 VALUES (
                     @CustomerNumber, @CustomerName, @TotalAmount, @Status, @ItemsJson,
                     @QuoteNumber, @Subtotal, @Discount, @IvaAmount, @PaymentTerms,
-                    @DeliveryNote, @AdvisorName, @PdfPath, @ClientRuc, @ClientCity, @ClientAddress, CURRENT_TIMESTAMP
+                    @DeliveryNote, @AdvisorName, @PdfPath, @ClientRuc, @ClientCity, @ClientAddress,
+                    @ValidityDays, datetime('now', '+' || CAST(@ValidityDays AS TEXT) || ' days'), @ParentQuoteId, @Version, CURRENT_TIMESTAMP
                 );
                 SELECT last_insert_rowid();
             """;
@@ -1275,8 +1304,27 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             insCmd.Parameters.AddWithValue("@ClientRuc", clientRuc);
             insCmd.Parameters.AddWithValue("@ClientCity", clientCity);
             insCmd.Parameters.AddWithValue("@ClientAddress", clientAddress);
+            insCmd.Parameters.AddWithValue("@ValidityDays", safeValidityDays);
+            insCmd.Parameters.AddWithValue("@ParentQuoteId", parentQuoteId.HasValue ? parentQuoteId.Value : DBNull.Value);
+            insCmd.Parameters.AddWithValue("@Version", safeVersion);
 
             var id = Convert.ToInt32(await insCmd.ExecuteScalarAsync() ?? 0);
+
+            if (parentQuoteId.HasValue && parentQuoteId.Value > 0)
+            {
+                await using var supCmd = connection.CreateCommand();
+                supCmd.Transaction = (SqliteTransaction)tx;
+                supCmd.CommandText = """
+                    UPDATE Quotations
+                    SET Status = 'superseded',
+                        ClosedAt = CURRENT_TIMESTAMP
+                    WHERE Id = @ParentId
+                      AND Status IN ('draft', 'pending_approval', 'sent', 'expired');
+                """;
+                supCmd.Parameters.AddWithValue("@ParentId", parentQuoteId.Value);
+                await supCmd.ExecuteNonQueryAsync();
+            }
+
             await tx.CommitAsync();
             return (id, quoteNumber);
         }
@@ -1454,6 +1502,54 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         return $"****{digits[^4..]}";
     }
 
+    private static QuotationRecord ReadQuotationRecord(SqliteDataReader reader) => new(
+        Id: reader.GetInt32(0),
+        QuoteNumber: reader.GetString(1),
+        CustomerNumber: reader.GetString(2),
+        CustomerName: reader.GetString(3),
+        Status: reader.GetString(4),
+        ItemsJson: reader.GetString(5),
+        Subtotal: reader.GetDouble(6),
+        Discount: reader.GetDouble(7),
+        IvaAmount: reader.GetDouble(8),
+        TotalAmount: reader.GetDouble(9),
+        PaymentTerms: reader.GetString(10),
+        DeliveryNote: reader.GetString(11),
+        AdvisorName: reader.GetString(12),
+        ClientRuc: reader.GetString(13),
+        ClientCity: reader.GetString(14),
+        ClientAddress: reader.GetString(15),
+        CreatedAt: reader.GetString(16),
+        ValidityDays: reader.GetInt32(17),
+        ValidUntil: reader.GetString(18),
+        ParentQuoteId: reader.IsDBNull(19) ? null : reader.GetInt32(19),
+        Version: reader.GetInt32(20)
+    );
+
+    private const string QuotationSelectColumns = """
+        Id,
+        COALESCE(QuoteNumber, ''),
+        CustomerNumber,
+        COALESCE(CustomerName, CustomerNumber),
+        COALESCE(Status, 'draft'),
+        COALESCE(ItemsJson, '[]'),
+        COALESCE(Subtotal, 0),
+        COALESCE(Discount, 0),
+        COALESCE(IvaAmount, 0),
+        TotalAmount,
+        COALESCE(PaymentTerms, 'CONTADO'),
+        COALESCE(DeliveryNote, ''),
+        COALESCE(AdvisorName, 'Ing. Kely Pacalla'),
+        COALESCE(ClientRuc, 'N/A'),
+        COALESCE(ClientCity, 'GUAYAQUIL'),
+        COALESCE(ClientAddress, 'N/A'),
+        COALESCE(CreatedAt, ''),
+        COALESCE(ValidityDays, 7),
+        COALESCE(ValidUntil, ''),
+        ParentQuoteId,
+        COALESCE(Version, 1)
+    """;
+
     /// <summary>
     /// Recupera una proforma por su código correlativo.
     /// </summary>
@@ -1464,25 +1560,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         {
             await using var connection = await OpenConnectionAsync();
             await using var cmd = connection.CreateCommand();
-            cmd.CommandText = """
-                SELECT
-                    Id,
-                    COALESCE(QuoteNumber, ''),
-                    CustomerNumber,
-                    COALESCE(CustomerName, CustomerNumber),
-                    COALESCE(Status, 'draft'),
-                    COALESCE(ItemsJson, '[]'),
-                    COALESCE(Subtotal, 0),
-                    COALESCE(Discount, 0),
-                    COALESCE(IvaAmount, 0),
-                    TotalAmount,
-                    COALESCE(PaymentTerms, 'CONTADO'),
-                    COALESCE(DeliveryNote, ''),
-                    COALESCE(AdvisorName, 'Ing. Kely Pacalla'),
-                    COALESCE(ClientRuc, 'N/A'),
-                    COALESCE(ClientCity, 'GUAYAQUIL'),
-                    COALESCE(ClientAddress, 'N/A'),
-                    COALESCE(CreatedAt, '')
+            cmd.CommandText = $"""
+                SELECT {QuotationSelectColumns}
                 FROM Quotations
                 WHERE QuoteNumber = @QuoteNumber
                 ORDER BY Id DESC
@@ -1492,25 +1571,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             await using var reader = await cmd.ExecuteReaderAsync();
             if (await reader.ReadAsync())
             {
-                return new QuotationRecord(
-                    Id: reader.GetInt32(0),
-                    QuoteNumber: reader.GetString(1),
-                    CustomerNumber: reader.GetString(2),
-                    CustomerName: reader.GetString(3),
-                    Status: reader.GetString(4),
-                    ItemsJson: reader.GetString(5),
-                    Subtotal: reader.GetDouble(6),
-                    Discount: reader.GetDouble(7),
-                    IvaAmount: reader.GetDouble(8),
-                    TotalAmount: reader.GetDouble(9),
-                    PaymentTerms: reader.GetString(10),
-                    DeliveryNote: reader.GetString(11),
-                    AdvisorName: reader.GetString(12),
-                    ClientRuc: reader.GetString(13),
-                    ClientCity: reader.GetString(14),
-                    ClientAddress: reader.GetString(15),
-                    CreatedAt: reader.GetString(16)
-                );
+                return ReadQuotationRecord(reader);
             }
         }
         catch (Exception ex)
@@ -1530,25 +1591,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         {
             await using var connection = await OpenConnectionAsync();
             await using var cmd = connection.CreateCommand();
-            cmd.CommandText = """
-                SELECT
-                    Id,
-                    COALESCE(QuoteNumber, ''),
-                    CustomerNumber,
-                    COALESCE(CustomerName, CustomerNumber),
-                    COALESCE(Status, 'pending_approval'),
-                    COALESCE(ItemsJson, '[]'),
-                    COALESCE(Subtotal, 0),
-                    COALESCE(Discount, 0),
-                    COALESCE(IvaAmount, 0),
-                    TotalAmount,
-                    COALESCE(PaymentTerms, 'CONTADO'),
-                    COALESCE(DeliveryNote, ''),
-                    COALESCE(AdvisorName, 'Ing. Kely Pacalla'),
-                    COALESCE(ClientRuc, 'N/A'),
-                    COALESCE(ClientCity, 'GUAYAQUIL'),
-                    COALESCE(ClientAddress, 'N/A'),
-                    COALESCE(CreatedAt, '')
+            cmd.CommandText = $"""
+                SELECT {QuotationSelectColumns}
                 FROM Quotations
                 WHERE Status = 'pending_approval'
                   AND (@CustomerNumber = '' OR CustomerNumber = @CustomerNumber)
@@ -1560,25 +1604,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             await using var reader = await cmd.ExecuteReaderAsync();
             while (await reader.ReadAsync())
             {
-                list.Add(new QuotationRecord(
-                    Id: reader.GetInt32(0),
-                    QuoteNumber: reader.GetString(1),
-                    CustomerNumber: reader.GetString(2),
-                    CustomerName: reader.GetString(3),
-                    Status: reader.GetString(4),
-                    ItemsJson: reader.GetString(5),
-                    Subtotal: reader.GetDouble(6),
-                    Discount: reader.GetDouble(7),
-                    IvaAmount: reader.GetDouble(8),
-                    TotalAmount: reader.GetDouble(9),
-                    PaymentTerms: reader.GetString(10),
-                    DeliveryNote: reader.GetString(11),
-                    AdvisorName: reader.GetString(12),
-                    ClientRuc: reader.GetString(13),
-                    ClientCity: reader.GetString(14),
-                    ClientAddress: reader.GetString(15),
-                    CreatedAt: reader.GetString(16)
-                ));
+                list.Add(ReadQuotationRecord(reader));
             }
         }
         catch (Exception ex)
@@ -1600,7 +1626,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         double? ivaAmount = null,
         double? totalAmount = null,
         string? advisorName = null,
-        string? deliveryNote = null)
+        string? deliveryNote = null,
+        int? validityDays = null)
     {
         if (string.IsNullOrWhiteSpace(quoteNumber)) return false;
         try
@@ -1615,7 +1642,16 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     IvaAmount = COALESCE(@IvaAmount, IvaAmount),
                     TotalAmount = COALESCE(@TotalAmount, TotalAmount),
                     AdvisorName = COALESCE(@AdvisorName, AdvisorName),
-                    DeliveryNote = COALESCE(@DeliveryNote, DeliveryNote)
+                    DeliveryNote = COALESCE(@DeliveryNote, DeliveryNote),
+                    ValidityDays = COALESCE(@ValidityDays, ValidityDays),
+                    ValidUntil = CASE
+                        WHEN @NewStatus = 'sent' THEN datetime('now', '+' || CAST(COALESCE(@ValidityDays, ValidityDays, 7) AS TEXT) || ' days')
+                        ELSE ValidUntil
+                    END,
+                    ClosedAt = CASE
+                        WHEN @NewStatus IN ('won', 'lost', 'rejected', 'superseded', 'expired') THEN CURRENT_TIMESTAMP
+                        ELSE ClosedAt
+                    END
                 WHERE QuoteNumber = @QuoteNumber
                   AND Status = @ExpectedStatus;
             """;
@@ -1628,6 +1664,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             cmd.Parameters.AddWithValue("@TotalAmount", totalAmount.HasValue ? totalAmount.Value : DBNull.Value);
             cmd.Parameters.AddWithValue("@AdvisorName", (object?)advisorName ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@DeliveryNote", (object?)deliveryNote ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@ValidityDays", validityDays.HasValue ? Math.Clamp(validityDays.Value, 1, 90) : DBNull.Value);
             var affected = await cmd.ExecuteNonQueryAsync();
             return affected > 0;
         }
@@ -1864,64 +1901,104 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     /// </summary>
     public async Task<QuotationRecord?> GetLatestQuotationForCustomerAsync(string customerNumber)
     {
+        var list = await GetRecentQuotationsForCustomerAsync(customerNumber, limit: 1);
+        return list.FirstOrDefault();
+    }
+
+    /// <summary>
+    /// Lista las últimas proformas asociadas a un cliente ordenadas de más reciente a más antigua.
+    /// </summary>
+    public async Task<List<QuotationRecord>> GetRecentQuotationsForCustomerAsync(string customerNumber, int limit = 5)
+    {
+        var list = new List<QuotationRecord>();
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = $"""
+                SELECT {QuotationSelectColumns}
+                FROM Quotations
+                WHERE CustomerNumber = @Num
+                ORDER BY Id DESC
+                LIMIT @Limit;
+            """;
+            cmd.Parameters.AddWithValue("@Num", customerNumber.Trim());
+            cmd.Parameters.AddWithValue("@Limit", limit);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                list.Add(ReadQuotationRecord(reader));
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR RECENT QUOTATIONS] {ex.Message}");
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Marca como 'expired' todas las proformas abiertas (pending_approval/sent) cuya vigencia ValidUntil ya expiró.
+    /// </summary>
+    public async Task<int> ExpireOverdueQuotationsAsync()
+    {
         try
         {
             await using var connection = await OpenConnectionAsync();
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
-                SELECT
-                    Id,
-                    COALESCE(QuoteNumber, ''),
-                    CustomerNumber,
-                    COALESCE(CustomerName, CustomerNumber),
-                    COALESCE(Status, 'draft'),
-                    COALESCE(ItemsJson, '[]'),
-                    COALESCE(Subtotal, 0),
-                    COALESCE(Discount, 0),
-                    COALESCE(IvaAmount, 0),
-                    TotalAmount,
-                    COALESCE(PaymentTerms, 'CONTADO'),
-                    COALESCE(DeliveryNote, ''),
-                    COALESCE(AdvisorName, 'Ing. Kely Pacalla'),
-                    COALESCE(ClientRuc, 'N/A'),
-                    COALESCE(ClientCity, 'GUAYAQUIL'),
-                    COALESCE(ClientAddress, 'N/A'),
-                    COALESCE(CreatedAt, '')
-                FROM Quotations
-                WHERE CustomerNumber = @Num
-                ORDER BY Id DESC
-                LIMIT 1;
+                UPDATE Quotations
+                SET Status = 'expired',
+                    ClosedAt = CURRENT_TIMESTAMP
+                WHERE Status IN ('pending_approval', 'sent')
+                  AND ValidUntil IS NOT NULL
+                  AND ValidUntil < CURRENT_TIMESTAMP;
             """;
-            cmd.Parameters.AddWithValue("@Num", customerNumber.Trim());
-            await using var reader = await cmd.ExecuteReaderAsync();
-            if (await reader.ReadAsync())
-            {
-                return new QuotationRecord(
-                    Id: reader.GetInt32(0),
-                    QuoteNumber: reader.GetString(1),
-                    CustomerNumber: reader.GetString(2),
-                    CustomerName: reader.GetString(3),
-                    Status: reader.GetString(4),
-                    ItemsJson: reader.GetString(5),
-                    Subtotal: reader.GetDouble(6),
-                    Discount: reader.GetDouble(7),
-                    IvaAmount: reader.GetDouble(8),
-                    TotalAmount: reader.GetDouble(9),
-                    PaymentTerms: reader.GetString(10),
-                    DeliveryNote: reader.GetString(11),
-                    AdvisorName: reader.GetString(12),
-                    ClientRuc: reader.GetString(13),
-                    ClientCity: reader.GetString(14),
-                    ClientAddress: reader.GetString(15),
-                    CreatedAt: reader.GetString(16)
-                );
-            }
+            return await cmd.ExecuteNonQueryAsync();
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[ERROR LATEST QUOTATION] {ex.Message}");
+            Console.WriteLine($"[AVISO EXPIRE QUOTES] {ex.Message}");
+            return 0;
         }
-        return null;
+    }
+
+    /// <summary>
+    /// Recalcula DealValue en Contacts sumando solo proformas activas vigentes (sin vencidas, reemplazadas ni rechazadas).
+    /// </summary>
+    public async Task<double> RecalculateOpenDealValueAsync(string customerNumber)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var sumCmd = connection.CreateCommand();
+            sumCmd.CommandText = """
+                SELECT COALESCE(SUM(TotalAmount), 0.0)
+                FROM Quotations
+                WHERE CustomerNumber = @Num
+                  AND Status IN ('pending_approval', 'sent')
+                  AND (ValidUntil IS NULL OR ValidUntil >= CURRENT_TIMESTAMP);
+            """;
+            sumCmd.Parameters.AddWithValue("@Num", customerNumber);
+            var sum = Convert.ToDouble(await sumCmd.ExecuteScalarAsync() ?? 0.0);
+
+            await using var updCmd = connection.CreateCommand();
+            updCmd.CommandText = """
+                UPDATE Contacts
+                SET DealValue = @Val
+                WHERE CustomerNumber = @Num
+                  AND Stage NOT IN ('won', 'lost');
+            """;
+            updCmd.Parameters.AddWithValue("@Val", Math.Round(sum, 2));
+            updCmd.Parameters.AddWithValue("@Num", customerNumber);
+            await updCmd.ExecuteNonQueryAsync();
+            return sum;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO RECALC DEAL] {ex.Message}");
+            return 0.0;
+        }
     }
 
     /// <summary>

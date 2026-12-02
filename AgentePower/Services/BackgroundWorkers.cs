@@ -78,6 +78,7 @@ public sealed class WebhookQueueWorker(
 /// </summary>
 public sealed class InactivityNudgeWorker(
     IConversationStore conversationStore,
+    IQuotationStore quotationStore,
     IWhatsAppClient whatsAppClient,
     WebhookProcessingQueue queue,
     AgentOptions options,
@@ -91,11 +92,18 @@ public sealed class InactivityNudgeWorker(
         if (options.InactivityNudgeMinutes <= 0) return;
 
         logger.LogInformation("InactivityNudgeWorker iniciado ({Minutes} min).", options.InactivityNudgeMinutes);
+        var cycle = 0;
         try
         {
+            await quotationStore.ExpireOverdueQuotationsAsync();
             while (!stoppingToken.IsCancellationRequested)
             {
                 await Task.Delay(TimeSpan.FromSeconds(60), stoppingToken);
+                cycle++;
+                if (cycle % 30 == 0)
+                {
+                    await quotationStore.ExpireOverdueQuotationsAsync();
+                }
                 var inactiveNumbers = await conversationStore.GetInactiveBotSessionsAsync(options.InactivityNudgeMinutes, options.AdvisorWhatsAppNumber);
                 foreach (var num in inactiveNumbers)
                 {
