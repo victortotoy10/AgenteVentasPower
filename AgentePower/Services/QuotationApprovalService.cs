@@ -71,10 +71,11 @@ public sealed class QuotationApprovalService(
 
             var result = await CreateAndRenderAsync(req);
             await quotationStore.RecalculateOpenDealValueAsync(state.CustomerNumber);
+            var targetStage = await ResolveActivePipelineStageAsync(state.CustomerNumber, "quote_requested");
             await conversationStore.SetConversationStateAsync(
                 state.CustomerNumber,
                 priority: "high",
-                stage: "quote_requested",
+                stage: targetStage,
                 handoffReason: $"Proforma borrador #{result.QuoteNumber} pendiente de aprobación",
                 markNotified: true);
 
@@ -233,8 +234,17 @@ public sealed class QuotationApprovalService(
         }
 
         await quotationStore.RecalculateOpenDealValueAsync(q.CustomerNumber);
-        await conversationStore.SetConversationStateAsync(q.CustomerNumber, botActive: false, priority: "high", stage: "quote_requested");
+        var targetStage = await ResolveActivePipelineStageAsync(q.CustomerNumber, "quote_requested");
+        await conversationStore.SetConversationStateAsync(q.CustomerNumber, botActive: false, priority: "high", stage: targetStage);
         return new QuotationActionResult(true, $"🗑️ Borrador *#{q.QuoteNumber}* descartado (no enviado al cliente). Puedes responder o emitir una nueva desde el CRM para `{q.CustomerNumber}`.");
+    }
+
+    private async Task<string> ResolveActivePipelineStageAsync(string customerNumber, string fallbackStage)
+    {
+        var recent = await quotationStore.GetRecentQuotationsForCustomerAsync(customerNumber, limit: 8);
+        return recent.Any(q => string.Equals(q.Status, "sent", StringComparison.OrdinalIgnoreCase))
+            ? "negotiation"
+            : fallbackStage;
     }
 
     public async Task<QuotationActionResult> CloseDealAsync(

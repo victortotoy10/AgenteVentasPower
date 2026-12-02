@@ -51,11 +51,11 @@ public sealed class AgentOptions
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public Regex CloseChatRegex { get; } = new(
-        @"^\s*(?:muchas\s+)?(?:gracias[,\s]+)?(?:cierra|cerrar(?:\s+(?:el\s+)?chat|\s+conversaci[oó]n)?|eso\s+es\s+todo|nada\s+m[aá]s|no\s+gracias|ya\s+no\s+necesito\s+nada(?:\s+m[aá]s)?|todo\s+listo\s+gracias|listo\s+gracias\s+cierra)[\s!?.,👍😊]*$",
+        @"^\s*(?:(?:muchas\s+)?gracias[,\s!]*)?(?:(?:todo\s+listo|listo)[,\s]+)?(?:eso\s+(?:es|ser[ií]a)\s+todo|nada\s+m[aá]s|no\s+gracias|ya\s+no\s+necesito\s+nada(?:\s+m[aá]s)?|cierra|cerrar(?:\s+(?:el\s+)?chat|\s+conversaci[oó]n)?)(?:[,\s]+(?:muchas\s+)?gracias)*(?:[,\s]+(?:cierra|cerrar(?:\s+(?:el\s+)?chat|\s+conversaci[oó]n)?))?[\s!?.,👍😊]*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public Regex TrivialSkipRagRegex { get; } = new(
-        @"^\s*(?:hola(?:\s+a\s+todos)?|ola(?:\s+ola)?(?:\s+pasa(?:\s+pasa)?)?|al[oó]|buenas|buen(?:os|as)\s+(?:d[ií]as|tardes|noches)|c[oó]mo\s+est[aá]n?|qu[eé]\s+tal|saludos|sigue\s+ah[ií]|est[aá]n\s+ah[ií]|gracias|muchas\s+gracias|ok|okay|listo|perfecto|entendido|vale|bien|de\s+acuerdo|s[ií]|no|genial|excelente)[\s!?.,😊👍]*$",
+        @"^\s*(?:(?:hola(?:\s+a\s+todos)?|buenas)[,\s]+)?(?:hola(?:\s+a\s+todos)?|ola(?:\s+ola)?(?:\s+pasa(?:\s+pasa)?)?|al[oó]|buenas|buen(?:os|as)\s+(?:d[ií]as|tardes|noches)|saludos)(?:[,\s¿]+(?:c[oó]mo\s+est[aá]n?|qu[eé]\s+tal))?[\s!?.,😊👍]*$|^\s*[¿]?(?:c[oó]mo\s+est[aá]n?|qu[eé]\s+tal|sigue\s+ah[ií]|est[aá]n\s+ah[ií]|gracias|muchas\s+gracias|ok|okay|listo|perfecto|entendido|vale|bien|de\s+acuerdo|s[ií]|no|genial|excelente)[\s!?.,😊👍]*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public Regex ComplexThinkingRegex { get; } = new(

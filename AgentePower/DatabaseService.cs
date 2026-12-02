@@ -804,6 +804,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
             if (candidatePool.Count > 0)
             {
+                var queryLow = cleanQuery.ToLowerInvariant();
+                var asksBulkPack = queryLow.Contains("rollo") || queryLow.Contains("caja") || queryLow.Contains("carrete");
+
                 int ScoreCandidate(ProductRecord p)
                 {
                     var haystack = $"{p.Code} {p.Name} {p.Brand} {p.Series} {p.Family}".ToLowerInvariant();
@@ -817,6 +820,16 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                         }
                         else if (CatalogSynonyms.SearchSynonyms.TryGetValue(t, out var syns) &&
                                  syns.Any(s => haystack.Contains(s.ToLowerInvariant(), StringComparison.Ordinal)))
+                        {
+                            score += 2;
+                        }
+                    }
+
+                    if (!asksBulkPack)
+                    {
+                        var commercialUnit = AgentOptions.ResolveCommercialUnit(p);
+                        var nameUp = (p.Name ?? string.Empty).ToUpperInvariant();
+                        if (string.Equals(commercialUnit, "metro", StringComparison.OrdinalIgnoreCase) && !nameUp.Contains("ROLLO"))
                         {
                             score += 2;
                         }
@@ -1938,23 +1951,54 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     }
 
     /// <summary>
-    /// Marca como 'expired' todas las proformas abiertas (pending_approval/sent) cuya vigencia ValidUntil ya expiró.
+    /// Marca como 'expired' todas las proformas abiertas (pending_approval/sent) cuya vigencia ValidUntil ya expiró
+    /// y recalcula de inmediato DealValue de los contactos afectados.
     /// </summary>
     public async Task<int> ExpireOverdueQuotationsAsync()
     {
         try
         {
-            await using var connection = await OpenConnectionAsync();
-            await using var cmd = connection.CreateCommand();
-            cmd.CommandText = """
-                UPDATE Quotations
-                SET Status = 'expired',
-                    ClosedAt = CURRENT_TIMESTAMP
-                WHERE Status IN ('pending_approval', 'sent')
-                  AND ValidUntil IS NOT NULL
-                  AND ValidUntil < CURRENT_TIMESTAMP;
-            """;
-            return await cmd.ExecuteNonQueryAsync();
+            List<string> affectedCustomers = [];
+            int affected;
+            await using (var connection = await OpenConnectionAsync())
+            {
+                await using (var selCmd = connection.CreateCommand())
+                {
+                    selCmd.CommandText = """
+                        SELECT DISTINCT CustomerNumber
+                        FROM Quotations
+                        WHERE Status IN ('pending_approval', 'sent')
+                          AND ValidUntil IS NOT NULL
+                          AND ValidUntil < CURRENT_TIMESTAMP;
+                    """;
+                    await using var reader = await selCmd.ExecuteReaderAsync();
+                    while (await reader.ReadAsync())
+                    {
+                        var num = reader.IsDBNull(0) ? "" : reader.GetString(0);
+                        if (!string.IsNullOrWhiteSpace(num)) affectedCustomers.Add(num);
+                    }
+                }
+
+                await using var cmd = connection.CreateCommand();
+                cmd.CommandText = """
+                    UPDATE Quotations
+                    SET Status = 'expired',
+                        ClosedAt = CURRENT_TIMESTAMP
+                    WHERE Status IN ('pending_approval', 'sent')
+                      AND ValidUntil IS NOT NULL
+                      AND ValidUntil < CURRENT_TIMESTAMP;
+                """;
+                affected = await cmd.ExecuteNonQueryAsync();
+            }
+
+            if (affected > 0 && affectedCustomers.Count > 0)
+            {
+                foreach (var num in affectedCustomers)
+                {
+                    await RecalculateOpenDealValueAsync(num);
+                }
+            }
+            return affected;
         }
         catch (Exception ex)
         {
