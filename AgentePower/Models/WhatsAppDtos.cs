@@ -100,7 +100,8 @@ public record WhatsAppDocument(
 
 public record QuotationApprovalApiPayload(
     [property: JsonPropertyName("discountPercent")] double? DiscountPercent,
-    [property: JsonPropertyName("deliveryNote")] string? DeliveryNote
+    [property: JsonPropertyName("deliveryNote")] string? DeliveryNote,
+    [property: JsonPropertyName("ivaRate")] decimal? IvaRate = null
 );
 
 public record ResumeBotApiPayload(
@@ -139,7 +140,8 @@ public record ProformaApiPayload(
     [property: JsonPropertyName("advisorName")] string? AdvisorName,
     [property: JsonPropertyName("validityDays")] int? ValidityDays = null,
     [property: JsonPropertyName("parentQuoteNumber")] string? ParentQuoteNumber = null,
-    [property: JsonPropertyName("quoteNumber")] string? QuoteNumber = null
+    [property: JsonPropertyName("quoteNumber")] string? QuoteNumber = null,
+    [property: JsonPropertyName("ivaRate")] decimal? IvaRate = null
 )
 {
     public ProformaRequest ToProformaRequest(string status) => new(
@@ -165,6 +167,7 @@ public record ProformaApiPayload(
         AdvisorName: string.IsNullOrWhiteSpace(AdvisorName) ? "Ing. Kely Pacalla" : AdvisorName.Trim(),
         Status: status,
         ValidityDays: ValidityDays is > 0 ? Math.Clamp(ValidityDays.Value, 1, 90) : 7,
-        ParentQuoteNumber: string.IsNullOrWhiteSpace(ParentQuoteNumber) ? null : ParentQuoteNumber.Trim()
+        ParentQuoteNumber: string.IsNullOrWhiteSpace(ParentQuoteNumber) ? null : ParentQuoteNumber.Trim(),
+        IvaRate: Math.Clamp(IvaRate ?? 15m, 0m, 100m)
     );
 }

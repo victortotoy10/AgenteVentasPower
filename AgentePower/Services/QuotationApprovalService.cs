@@ -129,6 +129,7 @@ public sealed class QuotationApprovalService(
 
             if (recentOpenDraft != null)
             {
+                var draftIvaRate = Math.Clamp(Convert.ToDecimal(recentOpenDraft.IvaRate), 0m, 100m);
                 var updatedReq = new ProformaRequest(
                     CustomerNumber: state.CustomerNumber,
                     CustomerName: effectiveName,
@@ -143,9 +144,10 @@ public sealed class QuotationApprovalService(
                     Status: "pending_approval",
                     ValidityDays: recentOpenDraft.ValidityDays > 0 ? recentOpenDraft.ValidityDays : options.ProformaValidityDays,
                     Version: recentOpenDraft.Version,
-                    Origin: "sistema"
+                    Origin: "sistema",
+                    IvaRate: draftIvaRate
                 );
-                var updatedTotals = proformaService.CalculateTotals(parsedItems, 0.0, 0.0, includeIva: true);
+                var updatedTotals = proformaService.CalculateTotals(parsedItems, 0.0, 0.0, includeIva: true, ivaRate: draftIvaRate);
                 var updatedItemsJson = SerializeItemsJson(parsedItems);
 
                 var updatedOk = await quotationStore.UpdatePendingDraftAsync(
@@ -156,9 +158,10 @@ public sealed class QuotationApprovalService(
                     updatedItemsJson,
                     updatedTotals.GrossSubtotal,
                     updatedTotals.Discount,
-                    updatedTotals.Iva15,
+                    updatedTotals.IvaAmount,
                     updatedTotals.Total,
-                    deliveryNote);
+                    deliveryNote,
+                    ivaRate: (double)updatedTotals.IvaRate);
 
                 if (updatedOk)
                 {
@@ -265,10 +268,11 @@ public sealed class QuotationApprovalService(
         }
         else
         {
+            var ivaLabel = ProformaPdfService.FormatIvaRate(totals.IvaRate);
             advisorPrompt = $"""
                 📝 *Aprobar Proforma {headerTag} #{quoteNumber}*
                 • *Cliente:* {clientName} (`{state.CustomerNumber}`) | *CI/RUC:* {clientRuc} | *Ciudad:* {clientCity}
-                • *Total PVP:* ${totals.Total:0.00} USD (incl. IVA 15%)
+                • *Total PVP:* ${totals.Total:0.00} USD (incl. IVA {ivaLabel}%)
                 {itemsSummary}
 
                 *Responde para enviar al cliente o revisa en el CRM:*
@@ -287,7 +291,8 @@ public sealed class QuotationApprovalService(
         double discountPercent,
         string? customDeliveryNote = null,
         double maxDiscountPercent = 50.0,
-        string? approverName = null)
+        string? approverName = null,
+        decimal? ivaRate = null)
     {
         if (discountPercent < 0 || discountPercent > maxDiscountPercent)
         {
@@ -341,7 +346,8 @@ public sealed class QuotationApprovalService(
         var deliveryNote = string.IsNullOrWhiteSpace(customDeliveryNote) ? "TIEMPO DE ENTREGA INMEDIATO" : customDeliveryNote.Trim();
         var validityDays = q.ValidityDays > 0 ? Math.Clamp(q.ValidityDays, 1, 90) : options.ProformaValidityDays;
         var validUntilDisplay = DateTime.UtcNow.AddHours(-5).AddDays(validityDays).ToString("dd/MM/yyyy");
-        var totals = proformaService.CalculateTotals(items, pct, 0.0, includeIva: true);
+        var effectiveIvaRate = Math.Clamp(ivaRate ?? Convert.ToDecimal(q.IvaRate), 0m, 100m);
+        var totals = proformaService.CalculateTotals(items, pct, 0.0, includeIva: true, ivaRate: effectiveIvaRate);
 
         var req = new ProformaRequest(
             CustomerNumber: q.CustomerNumber,
@@ -359,7 +365,8 @@ public sealed class QuotationApprovalService(
             AdvisorName: effectiveAdvisor,
             Status: "sent",
             ValidityDays: validityDays,
-            Version: q.Version
+            Version: q.Version,
+            IvaRate: effectiveIvaRate
         );
 
         var (pdfBytes, _, fileName) = proformaService.GeneratePdf(req, q.QuoteNumber, totals);
@@ -370,18 +377,20 @@ public sealed class QuotationApprovalService(
             newStatus: "sent",
             subtotal: totals.GrossSubtotal,
             discount: totals.Discount,
-            ivaAmount: totals.Iva15,
+            ivaAmount: totals.IvaAmount,
             totalAmount: totals.Total,
             advisorName: effectiveAdvisor,
             deliveryNote: deliveryNote,
-            validityDays: validityDays);
+            validityDays: validityDays,
+            ivaRate: (double)effectiveIvaRate);
 
         if (!transitioned)
         {
             return new QuotationActionResult(false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya fue procesada simultáneamente.", totals.Total);
         }
 
-        var caption = $"📄 *Cotización Power ElectriMK No. {q.QuoteNumber}*\nTotal (incl. IVA 15%): *${totals.Total:0.00} USD*\nVigencia: _{validityDays} días (hasta {validUntilDisplay})_.";
+        var ivaLabel = effectiveIvaRate > 0m ? $"incl. IVA {ProformaPdfService.FormatIvaRate(effectiveIvaRate)}%" : "sin IVA";
+        var caption = $"📄 *Cotización Power ElectriMK No. {q.QuoteNumber}*\nTotal ({ivaLabel}): *${totals.Total:0.00} USD*\nVigencia: _{validityDays} días (hasta {validUntilDisplay})_.";
         var sent = await whatsAppClient.SendDocumentAsync(q.CustomerNumber, pdfBytes, fileName, caption);
 
         var histMsg = $"[Proforma PDF #{q.QuoteNumber} aprobada y enviada - Total: ${totals.Total:0.00} USD{(pct > 0 ? $" (Desc. {pct:0.##}%)" : "")}]";
@@ -576,7 +585,7 @@ public sealed class QuotationApprovalService(
             Version = version
         };
 
-        var totals = proformaService.CalculateTotals(effectiveReq.Items, effectiveReq.DiscountPercent, effectiveReq.DiscountFixed, effectiveReq.IncludeIva);
+        var totals = proformaService.CalculateTotals(effectiveReq.Items, effectiveReq.DiscountPercent, effectiveReq.DiscountFixed, effectiveReq.IncludeIva, effectiveReq.IvaRate);
         var itemsJson = SerializeItemsJson(effectiveReq.Items);
 
         var (qid, quoteNumber) = await quotationStore.CreateQuotationRecordAsync(
@@ -586,7 +595,7 @@ public sealed class QuotationApprovalService(
             itemsJson: itemsJson,
             subtotal: totals.GrossSubtotal,
             discount: totals.Discount,
-            ivaAmount: totals.Iva15,
+            ivaAmount: totals.IvaAmount,
             totalAmount: totals.Total,
             paymentTerms: effectiveReq.PaymentTerms,
             deliveryNote: effectiveReq.DeliveryNote,
@@ -597,7 +606,8 @@ public sealed class QuotationApprovalService(
             validityDays: validityDays,
             parentQuoteId: parentQuoteId,
             version: version,
-            origin: effectiveReq.Origin
+            origin: effectiveReq.Origin,
+            ivaRate: (double)totals.IvaRate
         );
 
         var (pdfBytes, filePath, fileName) = proformaService.GeneratePdf(effectiveReq, quoteNumber, totals);

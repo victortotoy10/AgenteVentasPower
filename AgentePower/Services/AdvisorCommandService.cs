@@ -192,7 +192,8 @@ public sealed class AdvisorCommandService(
             {
                 sb.AppendLine(itemLine);
             }
-            sb.AppendLine($"• *Subtotal:* ${q.Subtotal:0.00} | *Desc:* ${q.Discount:0.00} | *IVA 15%:* ${q.IvaAmount:0.00}");
+            var ivaLabel = ProformaPdfService.FormatIvaRate(Convert.ToDecimal(q.IvaRate));
+            sb.AppendLine($"• *Subtotal:* ${q.Subtotal:0.00} | *Desc:* ${q.Discount:0.00} | *IVA ({ivaLabel}%):* ${q.IvaAmount:0.00}");
             sb.AppendLine($"• *TOTAL:* *${q.TotalAmount:0.00} USD*");
 
             if (string.Equals(q.Status, "pending_approval", StringComparison.OrdinalIgnoreCase))

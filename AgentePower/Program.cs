@@ -235,7 +235,7 @@ app.MapPost("/api/proforma/render", (
     var safeQuoteNo = new string((body.QuoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
     var renderNo = string.IsNullOrWhiteSpace(safeQuoteNo) ? "BORRADOR" : safeQuoteNo;
     var proformaReq = body.ToProformaRequest("draft");
-    var totals = proformaPdf.CalculateTotals(proformaReq.Items, proformaReq.DiscountPercent, proformaReq.DiscountFixed, proformaReq.IncludeIva);
+    var totals = proformaPdf.CalculateTotals(proformaReq.Items, proformaReq.DiscountPercent, proformaReq.DiscountFixed, proformaReq.IncludeIva, proformaReq.IvaRate);
     var (pdfBytes, _, fileName) = proformaPdf.GeneratePdf(proformaReq, renderNo, totals);
 
     req.HttpContext.Response.Headers["X-Quote-Number"] = renderNo;
@@ -291,9 +291,21 @@ app.MapPost("/api/proforma/enviar", async (
     if (body.Items == null || body.Items.Count == 0) return Results.BadRequest(new { error = "Se requiere al menos un ítem." });
 
     var proformaReq = body.ToProformaRequest("sent");
+    var unpricedCount = proformaReq.Items.Count(i => i.UnitPrice <= 0.0);
+    if (unpricedCount > 0)
+    {
+        return Results.BadRequest(new
+        {
+            success = false,
+            error = $"La proforma tiene {unpricedCount} ítem(s) con precio $0.00 (por definir). Completa los precios antes de enviar por WhatsApp."
+        });
+    }
+
     var result = await quotationService.CreateAndRenderAsync(proformaReq);
 
-    var caption = $"📄 *Cotización Power ElectriMK No. {result.QuoteNumber}*\nTotal: *${result.Totals.Total:0.00} USD* ({(proformaReq.IncludeIva ? "incl. IVA 15%" : "sin IVA")}).\nVigencia: _{proformaReq.ValidityDays} días_.";
+    var effectiveIvaRate = proformaReq.IncludeIva ? proformaReq.IvaRate : 0m;
+    var ivaText = effectiveIvaRate > 0m ? $"incl. IVA {ProformaPdfService.FormatIvaRate(effectiveIvaRate)}%" : "sin IVA";
+    var caption = $"📄 *Cotización Power ElectriMK No. {result.QuoteNumber}*\nTotal: *${result.Totals.Total:0.00} USD* ({ivaText}).\nVigencia: _{proformaReq.ValidityDays} días_.";
     var sent = await whatsAppClient.SendDocumentAsync(proformaReq.CustomerNumber, result.PdfBytes, result.FileName, caption);
 
     var histMsg = $"[Proforma PDF #{result.QuoteNumber} enviada - Total: ${result.Totals.Total:0.00} USD]";
@@ -311,6 +323,8 @@ app.MapPost("/api/proforma/enviar", async (
         quoteNumber = result.QuoteNumber,
         totalAmount = result.Totals.Total,
         discount = result.Totals.Discount,
+        ivaRate = result.Totals.IvaRate,
+        ivaAmount = result.Totals.IvaAmount,
         iva15 = result.Totals.Iva15,
         mediaUrl = $"/api/proforma/{result.QuoteNumber}",
         mediaType = "application/pdf",
@@ -350,7 +364,7 @@ app.MapPost("/api/proforma/{quoteNumber}/aprobar", async (
     if (string.IsNullOrWhiteSpace(safeNo)) return Results.BadRequest(new { success = false, error = "Número de proforma inválido." });
 
     var existingQuote = await quotationStore.GetQuotationByNumberAsync(safeNo);
-    var res = await quotationService.ApproveAndSendAsync(safeNo, body?.DiscountPercent ?? 0.0, body?.DeliveryNote);
+    var res = await quotationService.ApproveAndSendAsync(safeNo, body?.DiscountPercent ?? 0.0, body?.DeliveryNote, ivaRate: body?.IvaRate);
     if (!res.Success)
     {
         return Results.BadRequest(new { success = false, error = res.Message });

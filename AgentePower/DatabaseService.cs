@@ -30,7 +30,9 @@ public record QuotationRecord(
     string ValidUntil = "",
     int? ParentQuoteId = null,
     int Version = 1,
-    string Origin = "asesor"
+    string Origin = "asesor",
+    double IvaRate = 15.0,
+    string UpdatedAt = ""
 );
 
 public record ConversationState(
@@ -312,7 +314,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 ClientRuc TEXT,
                 ClientCity TEXT,
                 ClientAddress TEXT,
-                CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+                IvaRate REAL NOT NULL DEFAULT 15.0,
+                CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UpdatedAt DATETIME
             );
         """;
         quoteSchemaCmd.ExecuteNonQuery();
@@ -350,18 +354,50 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
         try
         {
+            var existingQuoteCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var quotePragmaCmd = connection.CreateCommand())
+            {
+                quotePragmaCmd.CommandText = "PRAGMA table_info(Quotations);";
+                using var quotePragmaReader = quotePragmaCmd.ExecuteReader();
+                while (quotePragmaReader.Read())
+                {
+                    if (!quotePragmaReader.IsDBNull(1))
+                        existingQuoteCols.Add(quotePragmaReader.GetString(1));
+                }
+            }
+
+            if (!existingQuoteCols.Contains("IvaRate"))
+            {
+                using var addIvaCmd = connection.CreateCommand();
+                addIvaCmd.CommandText = "ALTER TABLE Quotations ADD COLUMN IvaRate REAL NOT NULL DEFAULT 15.0;";
+                addIvaCmd.ExecuteNonQuery();
+            }
+
+            if (!existingQuoteCols.Contains("UpdatedAt"))
+            {
+                using var addUpdatedCmd = connection.CreateCommand();
+                addUpdatedCmd.CommandText = "ALTER TABLE Quotations ADD COLUMN UpdatedAt DATETIME;";
+                addUpdatedCmd.ExecuteNonQuery();
+            }
+        }
+        catch { }
+
+        try
+        {
             using var backfillCmd = connection.CreateCommand();
             backfillCmd.CommandText = """
                 UPDATE Quotations
                 SET ValidityDays = COALESCE(ValidityDays, 7),
                     Version = COALESCE(Version, 1),
+                    IvaRate = COALESCE(IvaRate, 15.0),
+                    UpdatedAt = COALESCE(UpdatedAt, CreatedAt, CURRENT_TIMESTAMP),
                     Origin = CASE
                         WHEN Origin IS NOT NULL AND Origin != '' THEN Origin
                         WHEN AdvisorName LIKE '%Borrador IA%' OR Status = 'pending_approval' THEN 'sistema'
                         ELSE 'asesor'
                     END,
                     ValidUntil = COALESCE(ValidUntil, datetime(COALESCE(CreatedAt, CURRENT_TIMESTAMP), '+' || CAST(COALESCE(ValidityDays, 7) AS TEXT) || ' days'))
-                WHERE ValidUntil IS NULL OR ValidityDays IS NULL OR Version IS NULL OR Origin IS NULL OR Origin = '';
+                WHERE ValidUntil IS NULL OR ValidityDays IS NULL OR Version IS NULL OR Origin IS NULL OR Origin = '' OR IvaRate IS NULL OR UpdatedAt IS NULL;
             """;
             backfillCmd.ExecuteNonQuery();
         }
@@ -1347,7 +1383,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         int validityDays = 7,
         int? parentQuoteId = null,
         int version = 1,
-        string origin = "asesor")
+        string origin = "asesor",
+        double ivaRate = 15.0)
     {
         try
         {
@@ -1368,6 +1405,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             var safeValidityDays = Math.Clamp(validityDays, 1, 90);
             var safeVersion = Math.Max(1, version);
             var safeOrigin = string.Equals(origin, "sistema", StringComparison.OrdinalIgnoreCase) ? "sistema" : "asesor";
+            var safeIvaRate = Math.Clamp(ivaRate, 0.0, 100.0);
             var pdfPath = $"proformas/Cotizacion_{quoteNumber}.pdf";
             await using var insCmd = connection.CreateCommand();
             insCmd.Transaction = (SqliteTransaction)tx;
@@ -1376,13 +1414,13 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     CustomerNumber, CustomerName, TotalAmount, Status, ItemsJson,
                     QuoteNumber, Subtotal, Discount, IvaAmount, PaymentTerms,
                     DeliveryNote, AdvisorName, PdfPath, ClientRuc, ClientCity, ClientAddress,
-                    ValidityDays, ValidUntil, ParentQuoteId, Version, Origin, CreatedAt
+                    ValidityDays, ValidUntil, ParentQuoteId, Version, Origin, IvaRate, CreatedAt, UpdatedAt
                 )
                 VALUES (
                     @CustomerNumber, @CustomerName, @TotalAmount, @Status, @ItemsJson,
                     @QuoteNumber, @Subtotal, @Discount, @IvaAmount, @PaymentTerms,
                     @DeliveryNote, @AdvisorName, @PdfPath, @ClientRuc, @ClientCity, @ClientAddress,
-                    @ValidityDays, datetime('now', '+' || CAST(@ValidityDays AS TEXT) || ' days'), @ParentQuoteId, @Version, @Origin, CURRENT_TIMESTAMP
+                    @ValidityDays, datetime('now', '+' || CAST(@ValidityDays AS TEXT) || ' days'), @ParentQuoteId, @Version, @Origin, @IvaRate, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
                 );
                 SELECT last_insert_rowid();
             """;
@@ -1406,6 +1444,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             insCmd.Parameters.AddWithValue("@ParentQuoteId", parentQuoteId.HasValue ? parentQuoteId.Value : DBNull.Value);
             insCmd.Parameters.AddWithValue("@Version", safeVersion);
             insCmd.Parameters.AddWithValue("@Origin", safeOrigin);
+            insCmd.Parameters.AddWithValue("@IvaRate", safeIvaRate);
 
             var id = Convert.ToInt32(await insCmd.ExecuteScalarAsync() ?? 0);
 
@@ -1623,7 +1662,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         ValidUntil: reader.GetString(18),
         ParentQuoteId: reader.IsDBNull(19) ? null : reader.GetInt32(19),
         Version: reader.GetInt32(20),
-        Origin: reader.IsDBNull(21) ? "asesor" : reader.GetString(21)
+        Origin: reader.IsDBNull(21) ? "asesor" : reader.GetString(21),
+        IvaRate: reader.IsDBNull(22) ? 15.0 : reader.GetDouble(22),
+        UpdatedAt: reader.IsDBNull(23) ? "" : reader.GetString(23)
     );
 
     private const string QuotationSelectColumns = """
@@ -1648,7 +1689,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         COALESCE(ValidUntil, ''),
         ParentQuoteId,
         COALESCE(Version, 1),
-        COALESCE(Origin, 'asesor')
+        COALESCE(Origin, 'asesor'),
+        COALESCE(IvaRate, 15.0),
+        COALESCE(UpdatedAt, CreatedAt, '')
     """;
 
     /// <summary>
@@ -1763,7 +1806,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         string? advisorName = null,
         string? deliveryNote = null,
         int? validityDays = null,
-        string? lostReason = null)
+        string? lostReason = null,
+        double? ivaRate = null)
     {
         if (string.IsNullOrWhiteSpace(quoteNumber)) return false;
         try
@@ -1777,6 +1821,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     Discount = COALESCE(@Discount, Discount),
                     IvaAmount = COALESCE(@IvaAmount, IvaAmount),
                     TotalAmount = COALESCE(@TotalAmount, TotalAmount),
+                    IvaRate = COALESCE(@IvaRate, IvaRate),
                     AdvisorName = COALESCE(@AdvisorName, AdvisorName),
                     DeliveryNote = COALESCE(@DeliveryNote, DeliveryNote),
                     ValidityDays = COALESCE(@ValidityDays, ValidityDays),
@@ -1788,7 +1833,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     ClosedAt = CASE
                         WHEN @NewStatus IN ('won', 'lost', 'rejected', 'superseded', 'expired') THEN CURRENT_TIMESTAMP
                         ELSE ClosedAt
-                    END
+                    END,
+                    UpdatedAt = CURRENT_TIMESTAMP
                 WHERE QuoteNumber = @QuoteNumber
                   AND Status = @ExpectedStatus;
             """;
@@ -1799,6 +1845,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             cmd.Parameters.AddWithValue("@Discount", discount.HasValue ? discount.Value : DBNull.Value);
             cmd.Parameters.AddWithValue("@IvaAmount", ivaAmount.HasValue ? ivaAmount.Value : DBNull.Value);
             cmd.Parameters.AddWithValue("@TotalAmount", totalAmount.HasValue ? totalAmount.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@IvaRate", ivaRate.HasValue ? Math.Clamp(ivaRate.Value, 0.0, 100.0) : DBNull.Value);
             cmd.Parameters.AddWithValue("@AdvisorName", (object?)advisorName ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@DeliveryNote", (object?)deliveryNote ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@ValidityDays", validityDays.HasValue ? Math.Clamp(validityDays.Value, 1, 90) : DBNull.Value);
@@ -1826,7 +1873,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         double discount,
         double ivaAmount,
         double totalAmount,
-        string deliveryNote)
+        string deliveryNote,
+        double? ivaRate = null)
     {
         if (quotationId <= 0) return false;
         try
@@ -1843,7 +1891,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     Discount = @Discount,
                     IvaAmount = @IvaAmount,
                     TotalAmount = @TotalAmount,
-                    DeliveryNote = @DeliveryNote
+                    IvaRate = COALESCE(@IvaRate, IvaRate),
+                    DeliveryNote = @DeliveryNote,
+                    UpdatedAt = CURRENT_TIMESTAMP
                 WHERE Id = @Id
                   AND Status = 'pending_approval';
             """;
@@ -1856,6 +1906,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             cmd.Parameters.AddWithValue("@Discount", discount);
             cmd.Parameters.AddWithValue("@IvaAmount", ivaAmount);
             cmd.Parameters.AddWithValue("@TotalAmount", totalAmount);
+            cmd.Parameters.AddWithValue("@IvaRate", ivaRate.HasValue ? Math.Clamp(ivaRate.Value, 0.0, 100.0) : DBNull.Value);
             cmd.Parameters.AddWithValue("@DeliveryNote", deliveryNote);
             var affected = await cmd.ExecuteNonQueryAsync();
             return affected > 0;

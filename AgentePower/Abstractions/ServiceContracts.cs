@@ -78,7 +78,8 @@ public interface IQuotationStore
         int validityDays = 7,
         int? parentQuoteId = null,
         int version = 1,
-        string origin = "asesor");
+        string origin = "asesor",
+        double ivaRate = 15.0);
 
     Task<QuotationRecord?> GetQuotationByNumberAsync(string quoteNumber);
     Task<QuotationRecord?> GetLatestQuotationForCustomerAsync(string customerNumber);
@@ -96,7 +97,8 @@ public interface IQuotationStore
         string? advisorName = null,
         string? deliveryNote = null,
         int? validityDays = null,
-        string? lostReason = null);
+        string? lostReason = null,
+        double? ivaRate = null);
     Task<bool> UpdatePendingDraftAsync(
         int quotationId,
         string customerName,
@@ -107,7 +109,8 @@ public interface IQuotationStore
         double discount,
         double ivaAmount,
         double totalAmount,
-        string deliveryNote);
+        string deliveryNote,
+        double? ivaRate = null);
     Task UpdateQuotationOutcomeAsync(int quotationId, string newStatus, double? totalAmount = null, string? lostReason = null);
     Task<int> ExpireOverdueQuotationsAsync();
     Task<double> RecalculateOpenDealValueAsync(string customerNumber);
@@ -158,6 +161,6 @@ public interface ISecurityService
 
 public interface IProformaPdfService
 {
-    ProformaTotals CalculateTotals(List<ProformaItemInput> items, double discountPercent = 0.0, double discountFixed = 0.0, bool includeIva = true);
+    ProformaTotals CalculateTotals(List<ProformaItemInput> items, double discountPercent = 0.0, double discountFixed = 0.0, bool includeIva = true, decimal ivaRate = 15m);
     (byte[] PdfBytes, string FilePath, string FileName) GeneratePdf(ProformaRequest req, string quoteNumber, ProformaTotals totals);
 }

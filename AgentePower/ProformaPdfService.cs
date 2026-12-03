@@ -32,7 +32,8 @@ public record ProformaRequest(
     int ValidityDays = 7,
     int Version = 1,
     string? ParentQuoteNumber = null,
-    string Origin = "asesor"
+    string Origin = "asesor",
+    decimal IvaRate = 15m
 );
 
 public record ProformaTotals(
@@ -44,7 +45,9 @@ public record ProformaTotals(
     double Iva15,
     double Iva5,
     double Total,
-    double Saldo
+    double Saldo,
+    decimal IvaRate = 15m,
+    double IvaAmount = 0.0
 );
 
 public record ProformaResult(
@@ -69,42 +72,61 @@ public class ProformaPdfService : IProformaPdfService
         QuestPDF.Settings.License = LicenseType.Community;
     }
 
+    public static string FormatIvaRate(decimal rate)
+    {
+        var clamped = Math.Clamp(rate, 0m, 100m);
+        return clamped == Math.Truncate(clamped)
+            ? decimal.Truncate(clamped).ToString("0", CultureInfo.InvariantCulture)
+            : clamped.ToString("0.##", CultureInfo.InvariantCulture);
+    }
+
     public ProformaTotals CalculateTotals(
         List<ProformaItemInput> items,
         double discountPercent = 0.0,
         double discountFixed = 0.0,
-        bool includeIva = true)
+        bool includeIva = true,
+        decimal ivaRate = 15m)
     {
-        double gross = 0.0;
+        decimal gross = 0m;
         foreach (var it in items)
         {
-            var qty = Math.Max(0.0, it.Quantity);
-            var price = Math.Max(0.0, it.UnitPrice);
+            var qty = Math.Max(0m, Convert.ToDecimal(it.Quantity));
+            var price = Math.Max(0m, Convert.ToDecimal(it.UnitPrice));
             gross += Math.Round(qty * price, 2, MidpointRounding.AwayFromZero);
         }
         gross = Math.Round(gross, 2, MidpointRounding.AwayFromZero);
 
-        double pct = Math.Clamp(discountPercent, 0.0, 100.0);
-        double pctDiscount = Math.Round(gross * (pct / 100.0), 2, MidpointRounding.AwayFromZero);
-        double fixedDisc = Math.Max(0.0, discountFixed);
-        double totalDiscount = Math.Min(gross, Math.Round(pctDiscount + fixedDisc, 2, MidpointRounding.AwayFromZero));
+        var pct = Math.Clamp(Convert.ToDecimal(discountPercent), 0m, 100m);
+        var pctDiscount = Math.Round(gross * (pct / 100m), 2, MidpointRounding.AwayFromZero);
+        var fixedDisc = Math.Max(0m, Convert.ToDecimal(discountFixed));
+        var totalDiscount = Math.Min(gross, Math.Round(pctDiscount + fixedDisc, 2, MidpointRounding.AwayFromZero));
 
-        double netBase = Math.Round(gross - totalDiscount, 2, MidpointRounding.AwayFromZero);
-        double sub15 = includeIva ? netBase : 0.0;
-        double sub0 = includeIva ? 0.0 : netBase;
-        double iva15 = includeIva ? Math.Round(sub15 * 0.15, 2, MidpointRounding.AwayFromZero) : 0.0;
-        double total = Math.Round(netBase + iva15, 2, MidpointRounding.AwayFromZero);
+        var safeIvaRate = Math.Clamp(ivaRate, 0m, 100m);
+        var netBase = Math.Max(0m, Math.Round(gross - totalDiscount, 2, MidpointRounding.AwayFromZero));
+        var ivaAmount = includeIva
+            ? Math.Round(netBase * (safeIvaRate / 100m), 2, MidpointRounding.AwayFromZero)
+            : 0m;
+        var total = Math.Round(netBase + ivaAmount, 2, MidpointRounding.AwayFromZero);
+
+        var effectiveTax = includeIva && safeIvaRate > 0m;
+        var sub5 = effectiveTax && safeIvaRate == 5m ? (double)netBase : 0.0;
+        var iva5 = effectiveTax && safeIvaRate == 5m ? (double)ivaAmount : 0.0;
+        var subTax = effectiveTax && safeIvaRate != 5m ? (double)netBase : 0.0;
+        var ivaTax = effectiveTax && safeIvaRate != 5m ? (double)ivaAmount : 0.0;
+        var sub0 = !effectiveTax ? (double)netBase : 0.0;
 
         return new ProformaTotals(
-            GrossSubtotal: gross,
-            Discount: totalDiscount,
-            Subtotal15: sub15,
-            Subtotal5: 0.0,
+            GrossSubtotal: (double)gross,
+            Discount: (double)totalDiscount,
+            Subtotal15: subTax,
+            Subtotal5: sub5,
             Subtotal0: sub0,
-            Iva15: iva15,
-            Iva5: 0.0,
-            Total: total,
-            Saldo: total
+            Iva15: ivaTax,
+            Iva5: iva5,
+            Total: (double)total,
+            Saldo: (double)total,
+            IvaRate: safeIvaRate,
+            IvaAmount: (double)ivaAmount
         );
     }
 
@@ -290,12 +312,22 @@ public class ProformaPdfService : IProformaPdfService
                                     .AlignRight().Text(t => { var s = t.Span($"${value.ToString("#,##0.00", UsCulture)}"); if (bold) s.Bold(); });
                             }
 
+                            var effectiveRate = req.IncludeIva ? Math.Clamp(totals.IvaRate, 0m, 100m) : 0m;
+                            var rateText = FormatIvaRate(effectiveRate);
+                            var netBase = Math.Max(0.0, Math.Round(totals.GrossSubtotal - totals.Discount, 2, MidpointRounding.AwayFromZero));
+
                             AddTotalLine("Descuento:", totals.Discount, "#EBEBEB");
-                            AddTotalLine("Subtotal 15%:", totals.Subtotal15, "#FFFFFF");
-                            AddTotalLine("Subtotal 5%:", totals.Subtotal5, "#F5F5F5");
-                            AddTotalLine("Subtotal 0%:", totals.Subtotal0, "#FFFFFF");
-                            AddTotalLine("IVA 15%:", totals.Iva15, "#F5F5F5");
-                            AddTotalLine("IVA 5%:", totals.Iva5, "#FFFFFF");
+                            if (effectiveRate > 0m)
+                            {
+                                AddTotalLine($"Subtotal ({rateText}%):", netBase, "#FFFFFF");
+                                AddTotalLine("Subtotal 0%:", 0.0, "#F5F5F5");
+                                AddTotalLine($"IVA ({rateText}%):", totals.IvaAmount, "#FFFFFF");
+                            }
+                            else
+                            {
+                                AddTotalLine("Subtotal 0%:", netBase, "#FFFFFF");
+                                AddTotalLine("IVA (0%):", 0.0, "#F5F5F5");
+                            }
                             AddTotalLine("Total:", totals.Total, "#EBEBEB", bold: true);
                             AddTotalLine("Saldo:", totals.Saldo, "#FFFFFF", bold: true);
                         });
