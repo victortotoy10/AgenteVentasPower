@@ -70,7 +70,7 @@ public sealed class WebhookMessageProcessor(
             {
                 if (state.BotActive)
                 {
-                    errorReply = "¡Hola! Recibimos tu imagen, pero tuvimos un inconveniente técnico al descargarla desde WhatsApp. ¿Podrías reenviarla o indicarnos el código para ayudarte?";
+                    errorReply = "Hemos recibido su imagen, pero ocurrió un inconveniente técnico al descargarla desde WhatsApp. Por favor, reenvíela o indíquenos la referencia del equipo para asistirle.";
                 }
             }
             else
@@ -100,7 +100,7 @@ public sealed class WebhookMessageProcessor(
             {
                 if (state.BotActive)
                 {
-                    errorReply = "¡Hola! Recibimos tu nota de voz, pero tuvimos un inconveniente al descargar el audio. ¿Podrías reenviarlo o escribirnos brevemente qué producto necesitas?";
+                    errorReply = "Hemos recibido su nota de voz, pero ocurrió un inconveniente técnico al descargar el audio. Por favor, reenvíela o indíquenos brevemente el material requerido.";
                 }
             }
             else
@@ -115,7 +115,7 @@ public sealed class WebhookMessageProcessor(
                 {
                     mediaBytes = dlBytes;
                     mediaMimeType = cleanMime ?? effectiveMime;
-                    textoConsulta = "El cliente envió una nota de voz de WhatsApp. Escucha atentamente su requerimiento eléctrico, identifica referencias, capacidades o marcas solicitadas y respóndele de forma clara, cálida y breve.";
+                    textoConsulta = "El cliente envió una nota de voz de WhatsApp. Escuche atentamente su requerimiento eléctrico, identifique referencias, capacidades o marcas solicitadas y responda con tono ejecutivo, respetuoso y conciso (tratamiento de usted, sin emojis).";
                 }
             }
         }
@@ -134,7 +134,7 @@ public sealed class WebhookMessageProcessor(
             {
                 if (state.BotActive)
                 {
-                    errorReply = "¡Hola! Recibimos tu documento, pero ocurrió un inconveniente al descargarlo desde WhatsApp. ¿Podrías reenviarlo o compartirnos el listado en texto?";
+                    errorReply = "Hemos recibido su documento, pero ocurrió un inconveniente técnico al descargarlo desde WhatsApp. Por favor, reenvíelo o compártanos el listado en texto.";
                 }
             }
             else if (ext == ".pdf" || mediaStorage.NormalizeMimeType(dlMime) == "application/pdf")
@@ -145,7 +145,7 @@ public sealed class WebhookMessageProcessor(
                     Console.WriteLine($"[PDF RECHAZADO POR SEGURIDAD] De: {numeroCliente} - Motivo: {pdfSecurity.Reason}");
                     if (state.BotActive)
                     {
-                        errorReply = $"⚠️ No pudimos procesar el archivo PDF: {pdfSecurity.Reason}\n\nPor favor asegúrate de enviar un PDF válido y sin contraseñas, o compártenos el listado directamente en el chat.";
+                        errorReply = $"No fue posible procesar el archivo PDF: {pdfSecurity.Reason}\n\nPor favor, verifique que sea un documento PDF válido y sin contraseña, o compártanos el listado directamente por este medio.";
                     }
                 }
                 else
@@ -172,7 +172,7 @@ public sealed class WebhookMessageProcessor(
                     Console.WriteLine($"[DOCUMENTO RECHAZADO POR SEGURIDAD] De: {numeroCliente} - Motivo: {docSecurity.Reason}");
                     if (state.BotActive)
                     {
-                        errorReply = $"⚠️ No pudimos procesar el archivo adjunto: {docSecurity.Reason}\n\nEnvíanoslo en Excel estándar (.xlsx), PDF (.pdf) o compártenos el listado directamente en este chat.";
+                        errorReply = $"No fue posible procesar el archivo adjunto: {docSecurity.Reason}\n\nPor favor, envíelo en formato Excel estándar (.xlsx), PDF (.pdf) o compártanos el listado directamente por este medio.";
                     }
                 }
                 else
@@ -236,7 +236,7 @@ public sealed class WebhookMessageProcessor(
         // 4b. Cierre instantáneo estilo Kywi ("gracias cierra", "cierra", "eso es todo") -> 0 tokens Gemini
         if (message.Type == "text" && options.CloseChatRegex.IsMatch(textoConsulta))
         {
-            const string cierreMsg = "¡Gracias a ti! Que tengas un excelente día. 😊";
+            const string cierreMsg = "Muchas gracias por comunicarse con *Power ElectriMK*. Quedamos a su disposición. Que tenga un excelente día.";
             await conversationStore.SaveMessageAsync(numeroCliente, "user", textoConsulta);
             await conversationStore.SaveMessageAsync(numeroCliente, "model", cierreMsg);
             await conversationStore.MarkInactivityNudgeSentAsync(numeroCliente);
@@ -260,7 +260,7 @@ public sealed class WebhookMessageProcessor(
         var respuestaCliente = Regex.Replace(respuestaBrutaIa, @"\[\[(?:PROFORMA_BORRADOR|PROFORMA_REF):[^\]]*\]\]", string.Empty, RegexOptions.IgnoreCase).Trim();
         if (string.IsNullOrWhiteSpace(respuestaCliente))
         {
-            respuestaCliente = "Con gusto generé el borrador de tu proforma. Nuestra asesora comercial valida disponibilidad y descuentos para enviártela enseguida.";
+            respuestaCliente = "Hemos registrado el borrador de su proforma. Nuestro equipo comercial validará disponibilidad y condiciones para remitírsela a la brevedad.";
         }
 
         // 5b. Si el modelo incluyó marcador [[PROFORMA_BORRADOR:...]], generar PDF ANTES de responder (garantía anti-mentira)
@@ -270,7 +270,7 @@ public sealed class WebhookMessageProcessor(
             createdDraftQuoteNo = await quotationService.TryCreatePendingDraftAsync(state, refMatch.Groups[1].Value);
             if (string.IsNullOrWhiteSpace(createdDraftQuoteNo))
             {
-                respuestaCliente = "Perfecto, ya registré tus datos y requerimiento. Nuestra asesora comercial valida la referencia y te envía la proforma formal enseguida.";
+                respuestaCliente = "Hemos registrado sus datos y requerimiento. Nuestro equipo comercial validará la referencia y le remitirá la proforma formal a la brevedad.";
             }
             await conversationStore.SaveMessageAsync(numeroCliente, "model", respuestaCliente);
         }

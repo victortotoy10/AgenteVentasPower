@@ -85,7 +85,7 @@ public sealed class InactivityNudgeWorker(
     ILogger<InactivityNudgeWorker> logger) : BackgroundService
 {
     private const string NudgeMessage =
-        "¡Hola! ¿Aún te puedo ayudar con algo?\n\nComo no he visto mensajes en un rato, te consulto para saber si dejamos el chat abierto. Si ya no necesitas nada por ahora, podemos retomarlo cuando gustes. ¡Me avisas!";
+        "Estimado cliente, seguimos atentos a su requerimiento en *Power ElectriMK*.\n\nSi desea retomar su consulta o continuar con la cotización en otro momento, puede escribirnos nuevamente por este medio cuando guste.";
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
