@@ -57,7 +57,7 @@ public sealed class AgentOptions
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
         if (string.IsNullOrWhiteSpace(rawCsv)) return set;
-        foreach (var token in rawCsv.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (var token in rawCsv.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             var norm = NormalizeEcuadorPhone(token);
             if (!string.IsNullOrWhiteSpace(norm)) set.Add(norm);
