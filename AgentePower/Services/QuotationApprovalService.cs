@@ -92,13 +92,18 @@ public sealed class QuotationApprovalService(
                 ));
             }
 
-            if (parsedItems.Count == 0) return null;
-
             // Verificar si existe un borrador reciente del sistema (< 3h) para enriquecerlo sin duplicar
             var pendingList = await quotationStore.GetPendingApprovalQuotationsAsync(state.CustomerNumber, limit: 5);
             var recentOpenDraft = pendingList.FirstOrDefault(q =>
                 string.Equals(q.Origin, "sistema", StringComparison.OrdinalIgnoreCase) &&
                 IsWithinHours(q.CreatedAt, 3));
+
+            if (parsedItems.Count == 0 && recentOpenDraft != null)
+            {
+                parsedItems = DeserializeItemsFromJson(recentOpenDraft.ItemsJson);
+            }
+
+            if (parsedItems.Count == 0) return null;
 
             var effectiveName = hasExplicitName
                 ? parsedName
@@ -681,10 +686,34 @@ public sealed class QuotationApprovalService(
         return true;
     }
 
+    private static List<ProformaItemInput> DeserializeItemsFromJson(string? itemsJson)
+    {
+        if (string.IsNullOrWhiteSpace(itemsJson)) return [];
+        try
+        {
+            var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+            var raw = JsonSerializer.Deserialize<List<ProformaApiItem>>(itemsJson, jsonOpts) ?? [];
+            return raw
+                .Where(i => !string.IsNullOrWhiteSpace(i.Name) || !string.IsNullOrWhiteSpace(i.Code))
+                .Select(i => new ProformaItemInput(
+                    Code: string.IsNullOrWhiteSpace(i.Code) ? "S/C" : i.Code.Trim(),
+                    Name: string.IsNullOrWhiteSpace(i.Name) ? (i.Code ?? "Producto eléctrico").Trim() : i.Name.Trim(),
+                    Quantity: i.Quantity > 0 ? i.Quantity : 1.0,
+                    UnitPrice: Math.Max(0.0, i.UnitPrice),
+                    Unit: string.IsNullOrWhiteSpace(i.Unit) ? "Unid." : i.Unit.Trim(),
+                    Brand: string.IsNullOrWhiteSpace(i.Brand) ? "Por definir" : i.Brand.Trim()))
+                .ToList();
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
     private static (string ItemsSpec, string ClientName, string ClientRuc, string ClientCity, bool HasExplicitName, bool HasExplicitRuc, bool HasExplicitCity)
         ParseProformaDraftSpec(string rawSpec, string defaultClientName)
     {
-        var itemsSpec = rawSpec.Trim();
+        var itemsSpec = string.Empty;
         var clientName = string.IsNullOrWhiteSpace(defaultClientName) ? "Por definir" : defaultClientName;
         var clientRuc = "N/A";
         var clientCity = "GUAYAQUIL";
@@ -694,35 +723,61 @@ public sealed class QuotationApprovalService(
 
         if (rawSpec.Contains("ITEMS=", StringComparison.OrdinalIgnoreCase) || rawSpec.Contains('|'))
         {
+            var orphanItemParts = new List<string>();
             foreach (var part in rawSpec.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
                 var kv = part.Split('=', 2, StringSplitOptions.TrimEntries);
-                if (kv.Length != 2) continue;
-                var key = kv[0].Trim().ToUpperInvariant();
-                var val = kv[1].Trim();
+                var key = kv.Length == 2 ? kv[0].Trim().ToUpperInvariant() : string.Empty;
+                var val = kv.Length == 2 ? kv[1].Trim() : part.Trim();
+
                 if (key == "ITEMS")
                 {
-                    itemsSpec = val;
+                    if (!IsPlaceholderValue(val)) itemsSpec = val;
                     continue;
                 }
-                if (IsPlaceholderValue(val)) continue;
-
                 if (key == "CLIENTE")
                 {
-                    clientName = val;
-                    hasExplicitName = true;
+                    if (!IsPlaceholderValue(val))
+                    {
+                        clientName = val;
+                        hasExplicitName = true;
+                    }
+                    continue;
                 }
-                else if (key == "RUC")
+                if (key == "RUC")
                 {
-                    clientRuc = val;
-                    hasExplicitRuc = true;
+                    if (!IsPlaceholderValue(val))
+                    {
+                        clientRuc = val;
+                        hasExplicitRuc = true;
+                    }
+                    continue;
                 }
-                else if (key == "CIUDAD")
+                if (key == "CIUDAD")
                 {
-                    clientCity = val.ToUpperInvariant();
-                    hasExplicitCity = true;
+                    if (!IsPlaceholderValue(val))
+                    {
+                        clientCity = val.ToUpperInvariant();
+                        hasExplicitCity = true;
+                    }
+                    continue;
+                }
+
+                // Segmento de ítem directo sin prefijo "ITEMS=" (ej. "LC1D09BL~...~Unid.=10")
+                if (!string.IsNullOrWhiteSpace(part) && !IsPlaceholderValue(part))
+                {
+                    orphanItemParts.Add(part.Trim());
                 }
             }
+
+            if (string.IsNullOrWhiteSpace(itemsSpec) && orphanItemParts.Count > 0)
+            {
+                itemsSpec = string.Join(";", orphanItemParts);
+            }
+        }
+        else
+        {
+            itemsSpec = rawSpec.Trim();
         }
 
         return (itemsSpec, clientName, clientRuc, clientCity, hasExplicitName, hasExplicitRuc, hasExplicitCity);
