@@ -29,7 +29,8 @@ public record QuotationRecord(
     int ValidityDays = 7,
     string ValidUntil = "",
     int? ParentQuoteId = null,
-    int Version = 1
+    int Version = 1,
+    string Origin = "asesor"
 );
 
 public record ConversationState(
@@ -334,7 +335,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             "ALTER TABLE Quotations ADD COLUMN ValidityDays INTEGER DEFAULT 7;",
             "ALTER TABLE Quotations ADD COLUMN ValidUntil DATETIME;",
             "ALTER TABLE Quotations ADD COLUMN ParentQuoteId INTEGER;",
-            "ALTER TABLE Quotations ADD COLUMN Version INTEGER DEFAULT 1;"
+            "ALTER TABLE Quotations ADD COLUMN Version INTEGER DEFAULT 1;",
+            "ALTER TABLE Quotations ADD COLUMN Origin TEXT DEFAULT 'asesor';"
         })
         {
             try
@@ -353,8 +355,13 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 UPDATE Quotations
                 SET ValidityDays = COALESCE(ValidityDays, 7),
                     Version = COALESCE(Version, 1),
+                    Origin = CASE
+                        WHEN Origin IS NOT NULL AND Origin != '' THEN Origin
+                        WHEN AdvisorName LIKE '%Borrador IA%' OR Status = 'pending_approval' THEN 'sistema'
+                        ELSE 'asesor'
+                    END,
                     ValidUntil = COALESCE(ValidUntil, datetime(COALESCE(CreatedAt, CURRENT_TIMESTAMP), '+' || CAST(COALESCE(ValidityDays, 7) AS TEXT) || ' days'))
-                WHERE ValidUntil IS NULL OR ValidityDays IS NULL OR Version IS NULL;
+                WHERE ValidUntil IS NULL OR ValidityDays IS NULL OR Version IS NULL OR Origin IS NULL OR Origin = '';
             """;
             backfillCmd.ExecuteNonQuery();
         }
@@ -1339,7 +1346,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         string? customQuoteNumber = null,
         int validityDays = 7,
         int? parentQuoteId = null,
-        int version = 1)
+        int version = 1,
+        string origin = "asesor")
     {
         try
         {
@@ -1359,6 +1367,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
             var safeValidityDays = Math.Clamp(validityDays, 1, 90);
             var safeVersion = Math.Max(1, version);
+            var safeOrigin = string.Equals(origin, "sistema", StringComparison.OrdinalIgnoreCase) ? "sistema" : "asesor";
             var pdfPath = $"proformas/Cotizacion_{quoteNumber}.pdf";
             await using var insCmd = connection.CreateCommand();
             insCmd.Transaction = (SqliteTransaction)tx;
@@ -1367,13 +1376,13 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     CustomerNumber, CustomerName, TotalAmount, Status, ItemsJson,
                     QuoteNumber, Subtotal, Discount, IvaAmount, PaymentTerms,
                     DeliveryNote, AdvisorName, PdfPath, ClientRuc, ClientCity, ClientAddress,
-                    ValidityDays, ValidUntil, ParentQuoteId, Version, CreatedAt
+                    ValidityDays, ValidUntil, ParentQuoteId, Version, Origin, CreatedAt
                 )
                 VALUES (
                     @CustomerNumber, @CustomerName, @TotalAmount, @Status, @ItemsJson,
                     @QuoteNumber, @Subtotal, @Discount, @IvaAmount, @PaymentTerms,
                     @DeliveryNote, @AdvisorName, @PdfPath, @ClientRuc, @ClientCity, @ClientAddress,
-                    @ValidityDays, datetime('now', '+' || CAST(@ValidityDays AS TEXT) || ' days'), @ParentQuoteId, @Version, CURRENT_TIMESTAMP
+                    @ValidityDays, datetime('now', '+' || CAST(@ValidityDays AS TEXT) || ' days'), @ParentQuoteId, @Version, @Origin, CURRENT_TIMESTAMP
                 );
                 SELECT last_insert_rowid();
             """;
@@ -1396,6 +1405,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             insCmd.Parameters.AddWithValue("@ValidityDays", safeValidityDays);
             insCmd.Parameters.AddWithValue("@ParentQuoteId", parentQuoteId.HasValue ? parentQuoteId.Value : DBNull.Value);
             insCmd.Parameters.AddWithValue("@Version", safeVersion);
+            insCmd.Parameters.AddWithValue("@Origin", safeOrigin);
 
             var id = Convert.ToInt32(await insCmd.ExecuteScalarAsync() ?? 0);
 
@@ -1612,7 +1622,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         ValidityDays: reader.GetInt32(17),
         ValidUntil: reader.GetString(18),
         ParentQuoteId: reader.IsDBNull(19) ? null : reader.GetInt32(19),
-        Version: reader.GetInt32(20)
+        Version: reader.GetInt32(20),
+        Origin: reader.IsDBNull(21) ? "asesor" : reader.GetString(21)
     );
 
     private const string QuotationSelectColumns = """
@@ -1636,7 +1647,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         COALESCE(ValidityDays, 7),
         COALESCE(ValidUntil, ''),
         ParentQuoteId,
-        COALESCE(Version, 1)
+        COALESCE(Version, 1),
+        COALESCE(Origin, 'asesor')
     """;
 
     /// <summary>

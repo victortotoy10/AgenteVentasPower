@@ -77,7 +77,8 @@ public interface IQuotationStore
         string? customQuoteNumber = null,
         int validityDays = 7,
         int? parentQuoteId = null,
-        int version = 1);
+        int version = 1,
+        string origin = "asesor");
 
     Task<QuotationRecord?> GetQuotationByNumberAsync(string quoteNumber);
     Task<QuotationRecord?> GetLatestQuotationForCustomerAsync(string customerNumber);

@@ -31,7 +31,8 @@ public record ProformaRequest(
     string Status = "sent",
     int ValidityDays = 7,
     int Version = 1,
-    string? ParentQuoteNumber = null
+    string? ParentQuoteNumber = null,
+    string Origin = "asesor"
 );
 
 public record ProformaTotals(

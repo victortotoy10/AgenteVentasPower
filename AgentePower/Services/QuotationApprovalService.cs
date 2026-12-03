@@ -66,7 +66,8 @@ public sealed class QuotationApprovalService(
                 PaymentTerms: "CONTADO / POR DEFINIR",
                 AdvisorName: "Ing. Kely Pacalla (Borrador IA)",
                 Status: "pending_approval",
-                ValidityDays: options.ProformaValidityDays
+                ValidityDays: options.ProformaValidityDays,
+                Origin: "sistema"
             );
 
             var result = await CreateAndRenderAsync(req);
@@ -425,7 +426,8 @@ public sealed class QuotationApprovalService(
             clientAddress: effectiveReq.ClientAddress,
             validityDays: validityDays,
             parentQuoteId: parentQuoteId,
-            version: version
+            version: version,
+            origin: effectiveReq.Origin
         );
 
         var (pdfBytes, filePath, fileName) = proformaService.GeneratePdf(effectiveReq, quoteNumber, totals);
