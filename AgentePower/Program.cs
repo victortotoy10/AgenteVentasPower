@@ -153,6 +153,21 @@ app.MapPost("/api/whatsapp/webhook", async (
         {
             foreach (var change in changes)
             {
+                var statuses = change.Value?.Statuses;
+                if (statuses != null && statuses.Count > 0)
+                {
+                    foreach (var st in statuses)
+                    {
+                        if (string.Equals(st.Status, "failed", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var errSummary = st.Errors != null && st.Errors.Count > 0
+                                ? string.Join("; ", st.Errors.Select(e => $"[{e.Code}] {e.Title} {e.Message}".Trim()))
+                                : "sin detalle";
+                            Console.WriteLine($"[WHATSAPP DELIVERY FAILED] Para: {st.RecipientId} | Wamid: {st.Id} | Errores: {errSummary}");
+                        }
+                    }
+                }
+
                 var messages = change.Value?.Messages;
                 if (messages == null || messages.Count == 0) continue;
 
@@ -208,6 +223,27 @@ app.MapGet("/api/analytics/demanda", async (HttpRequest req, ICatalogStore catal
 .WithName("GetDemandAnalytics")
 .WithSummary("Consulta métricas de demanda y rotación comercial registradas por el agente");
 
+app.MapPost("/api/proforma/render", (
+    HttpRequest req,
+    [FromBody] ProformaApiPayload body,
+    IProformaPdfService proformaPdf,
+    AgentOptions opts) =>
+{
+    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    if (body.Items == null || body.Items.Count == 0) return Results.BadRequest(new { error = "Se requiere al menos un ítem." });
+
+    var safeQuoteNo = new string((body.QuoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
+    var renderNo = string.IsNullOrWhiteSpace(safeQuoteNo) ? "BORRADOR" : safeQuoteNo;
+    var proformaReq = body.ToProformaRequest("draft");
+    var totals = proformaPdf.CalculateTotals(proformaReq.Items, proformaReq.DiscountPercent, proformaReq.DiscountFixed, proformaReq.IncludeIva);
+    var (pdfBytes, _, fileName) = proformaPdf.GeneratePdf(proformaReq, renderNo, totals);
+
+    req.HttpContext.Response.Headers["X-Quote-Number"] = renderNo;
+    return Results.File(pdfBytes, "application/pdf", fileName);
+})
+.WithName("RenderProformaPdfOnly")
+.WithSummary("Renderiza el PDF de proforma sin insertar registros duplicados en SQLite");
+
 app.MapPost("/api/proforma/pdf", async (
     HttpRequest req,
     [FromBody] ProformaApiPayload body,
@@ -224,6 +260,22 @@ app.MapPost("/api/proforma/pdf", async (
 })
 .WithName("GenerateProformaPdf")
 .WithSummary("Genera el PDF oficial de Proforma Power ElectriMK con cálculo determinista");
+
+static async Task<(bool WindowOpen, double? HoursSinceLastMsg, string? Warning)> EvaluateMeta24hWindowAsync(
+    IConversationStore conversationStore,
+    string customerNumber,
+    bool sentOk)
+{
+    var lastUserMsg = await conversationStore.GetLastCustomerMessageAtAsync(customerNumber);
+    double? hoursSinceLastMsg = lastUserMsg.HasValue
+        ? Math.Round(Math.Max(0.0, (DateTime.UtcNow - lastUserMsg.Value).TotalHours), 1)
+        : null;
+    var windowOpen = hoursSinceLastMsg.HasValue && hoursSinceLastMsg.Value < 24.0;
+    var warning = !windowOpen
+        ? $"La ventana de 24h de WhatsApp con {customerNumber} está cerrada ({(hoursSinceLastMsg.HasValue ? $"último mensaje hace {hoursSinceLastMsg:0.#}h" : "sin mensajes entrantes")}). Meta bloquea documentos libres fuera de 24h; pide al cliente que escriba primero o descarga el PDF para reenviarlo manualmente."
+        : (!sentOk ? "Meta API no confirmó la entrega del documento." : null);
+    return (windowOpen, hoursSinceLastMsg, warning);
+}
 
 app.MapPost("/api/proforma/enviar", async (
     HttpRequest req,
@@ -250,6 +302,8 @@ app.MapPost("/api/proforma/enviar", async (
     await conversationStore.UpdateContactLastMessageAsync(proformaReq.CustomerNumber, histMsg, resetUnread: true);
     await quotationStore.RecalculateOpenDealValueAsync(proformaReq.CustomerNumber);
 
+    var (windowOpen, hoursSinceLastMessage, warning) = await EvaluateMeta24hWindowAsync(conversationStore, proformaReq.CustomerNumber, sent);
+
     return Results.Ok(new
     {
         success = true,
@@ -260,7 +314,10 @@ app.MapPost("/api/proforma/enviar", async (
         iva15 = result.Totals.Iva15,
         mediaUrl = $"/api/proforma/{result.QuoteNumber}",
         mediaType = "application/pdf",
-        dispatchStatus = sent ? "sent_to_whatsapp" : "stored_locally"
+        dispatchStatus = sent ? "sent_to_whatsapp" : "stored_locally",
+        windowOpen,
+        hoursSinceLastMessage,
+        warning
     });
 })
 .WithName("SendProformaPdfWhatsApp")
@@ -284,16 +341,36 @@ app.MapPost("/api/proforma/{quoteNumber}/aprobar", async (
     string quoteNumber,
     [FromBody] QuotationApprovalApiPayload? body,
     QuotationApprovalService quotationService,
+    IQuotationStore quotationStore,
+    IConversationStore conversationStore,
     AgentOptions opts) =>
 {
     if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
     var safeNo = new string((quoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
     if (string.IsNullOrWhiteSpace(safeNo)) return Results.BadRequest(new { success = false, error = "Número de proforma inválido." });
 
+    var existingQuote = await quotationStore.GetQuotationByNumberAsync(safeNo);
     var res = await quotationService.ApproveAndSendAsync(safeNo, body?.DiscountPercent ?? 0.0, body?.DeliveryNote);
-    return res.Success
-        ? Results.Ok(new { success = true, message = res.Message, totalAmount = res.TotalAmount, dispatchStatus = res.DispatchStatus })
-        : Results.BadRequest(new { success = false, error = res.Message });
+    if (!res.Success)
+    {
+        return Results.BadRequest(new { success = false, error = res.Message });
+    }
+
+    var sentOk = string.Equals(res.DispatchStatus, "sent_to_whatsapp", StringComparison.OrdinalIgnoreCase);
+    var (windowOpen, hoursSinceLastMessage, warning) = existingQuote != null
+        ? await EvaluateMeta24hWindowAsync(conversationStore, existingQuote.CustomerNumber, sentOk)
+        : (true, (double?)null, (string?)null);
+
+    return Results.Ok(new
+    {
+        success = true,
+        message = res.Message,
+        totalAmount = res.TotalAmount,
+        dispatchStatus = res.DispatchStatus,
+        windowOpen,
+        hoursSinceLastMessage,
+        warning
+    });
 })
 .WithName("ApproveProformaAndSend")
 .WithSummary("Aprueba una proforma borrador (con descuento opcional) y la envía al cliente por WhatsApp");

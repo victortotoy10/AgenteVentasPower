@@ -35,7 +35,22 @@ public record WhatsAppChange(
 public record WhatsAppValue(
     [property: JsonPropertyName("messaging_product")] string? MessagingProduct,
     [property: JsonPropertyName("contacts")] List<WhatsAppContact>? Contacts,
-    [property: JsonPropertyName("messages")] List<WhatsAppMessage>? Messages
+    [property: JsonPropertyName("messages")] List<WhatsAppMessage>? Messages,
+    [property: JsonPropertyName("statuses")] List<WhatsAppStatus>? Statuses
+);
+
+public record WhatsAppStatus(
+    [property: JsonPropertyName("id")] string? Id,
+    [property: JsonPropertyName("status")] string? Status,
+    [property: JsonPropertyName("timestamp")] string? Timestamp,
+    [property: JsonPropertyName("recipient_id")] string? RecipientId,
+    [property: JsonPropertyName("errors")] List<WhatsAppStatusError>? Errors
+);
+
+public record WhatsAppStatusError(
+    [property: JsonPropertyName("code")] int Code,
+    [property: JsonPropertyName("title")] string? Title,
+    [property: JsonPropertyName("message")] string? Message
 );
 
 public record WhatsAppContact(
@@ -123,7 +138,8 @@ public record ProformaApiPayload(
     [property: JsonPropertyName("paymentTerms")] string? PaymentTerms,
     [property: JsonPropertyName("advisorName")] string? AdvisorName,
     [property: JsonPropertyName("validityDays")] int? ValidityDays = null,
-    [property: JsonPropertyName("parentQuoteNumber")] string? ParentQuoteNumber = null
+    [property: JsonPropertyName("parentQuoteNumber")] string? ParentQuoteNumber = null,
+    [property: JsonPropertyName("quoteNumber")] string? QuoteNumber = null
 )
 {
     public ProformaRequest ToProformaRequest(string status) => new(
