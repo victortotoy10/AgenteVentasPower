@@ -220,9 +220,42 @@ public sealed class GeminiAiAgentService(
                 .Where(h => h.Role == "user" && !h.Message.StartsWith("[Fotografía", StringComparison.OrdinalIgnoreCase) && !h.Message.StartsWith("[Nota de voz", StringComparison.OrdinalIgnoreCase))
                 .TakeLast(3)
                 .Select(h => h.Message.Trim())
-                .Where(s => !string.IsNullOrWhiteSpace(s) && !options.TrivialSkipRagRegex.IsMatch(s));
+                .Where(s => !string.IsNullOrWhiteSpace(s) && !options.TrivialSkipRagRegex.IsMatch(s))
+                .ToList();
 
-            var historyQuery = string.Join(" ", recentUserMsgs);
+            var hadRecentMedia = historial.Any(h =>
+                h.Role == "user" &&
+                (h.Message.StartsWith("[Fotografía", StringComparison.OrdinalIgnoreCase) ||
+                 h.Message.StartsWith("[Nota de voz", StringComparison.OrdinalIgnoreCase)));
+
+            var queryParts = new List<string>();
+            if (hadRecentMedia || recentUserMsgs.Count == 0)
+            {
+                var recentModelText = string.Join(" ", historial
+                    .Where(h => h.Role == "model" && !string.IsNullOrWhiteSpace(h.Message))
+                    .TakeLast(2)
+                    .Select(h => h.Message));
+
+                var extractedRefs = Regex.Matches(recentModelText, @"\b[A-Za-z0-9-]{4,20}\b")
+                    .Select(m => m.Value)
+                    .Where(v => v.Any(char.IsDigit) && v.Any(char.IsLetter))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(5)
+                    .ToList();
+
+                queryParts.AddRange(extractedRefs);
+
+                var modelKeywords = recentModelText
+                    .Split(new[] { ' ', ',', '.', ';', ':', '(', ')', '*', '\n', '\r', '?', '!' }, StringSplitOptions.RemoveEmptyEntries)
+                    .Where(w => w.Length >= 4 && !w.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                    .Where(w => !Regex.IsMatch(w, @"^(?:para|como|tenemos|disponemos|proforma|formal|catalogo|nuestro|equipo|comercial|unidades|nombre|empresa|ciudad|deseas|confirmas)$", RegexOptions.IgnoreCase))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(6);
+                queryParts.AddRange(modelKeywords);
+            }
+
+            queryParts.AddRange(recentUserMsgs);
+            var historyQuery = string.Join(" ", queryParts).Trim();
             if (!string.IsNullOrWhiteSpace(historyQuery))
             {
                 var histProducts = await catalogStore.SearchProductsAsync(historyQuery, limit: 5, customerNumber: null);
@@ -416,6 +449,7 @@ public sealed class GeminiAiAgentService(
                - Cuando pidan funda o cable en pulgadas sin mencionar "rollo", prioriza y ofrece la presentación **por metro** (ej. opciones `FDA-*` americana e importada si figuran en catálogo) usando siempre su unidad real (`metro`, `Unid.`, `rollo`). NUNCA digas "la unidad" si se vende por metro.
             5. GESTIÓN MULTIMARCA, COMPATIBILIDAD Y RELEVANCIA:
                - PROHIBIDO recitar listas de marcas no pedidas. Si pide una marca o código específico, cíñete 100% a esa marca (salvo que pida equivalentes).
+               - CÓDIGO EXACTO VS EQUIVALENTE: si el código leído en una fotografía o indicado por el cliente (ej. `LC1D09BL`) NO coincide letra por letra con ningún `(Cód: ...)` de <catalogo_disponible>, PROHIBIDO decir *"disponemos de este modelo exacto"*. Aclara con honestidad que manejamos el equivalente en catálogo (citando el código real listado en `<catalogo_disponible>`) y pregunta si desea proformar ese equivalente o gestionar el código exacto bajo pedido especial.
                - FILTRO DE RELEVANCIA Y COMPATIBILIDAD: si algún resultado en <catalogo_disponible> es de una categoría distinta o incompatible con lo pedido (ej. un amperímetro cuando pidieron un breaker, un pasamuro ante un saludo, o el control remoto `SEN-071` que es exclusivo para luminarias HighBay PFM ofrecido junto a un foco E27), IGNÓRALO completamente y nunca los combines.
                - Si el mensaje es un saludo o llamado de atención ("hola", "ola pasa"), retoma con naturalidad el tema pendiente de <historial_reciente>.
             6. PROHIBIDO RECHAZAR VENTAS Y CERO FRICCIÓN:
@@ -432,7 +466,7 @@ public sealed class GeminiAiAgentService(
                - PASO 2 (GENERAR BORRADOR COMPLETO): Cuando el cliente ya indicó **cantidad + cliente** (o confirmó los datos fiscales previos) para códigos con `Borrador PDF automático: SÍ`:
                  * Confirma directamente en primera persona plural que **ya enviamos el borrador a revisión de nuestro equipo comercial** para validar stock, aplicar condiciones y remitirle la proforma formal enseguida.
                  * PROHIBIDO preguntar *"¿deseas que agregue...?"* o volver a preguntar variantes ya elegidas (si ya indicó un código exacto como `FDA-015`, confirma la americana sin repreguntar *"¿USA o ESCO?"*).
-                 * Añade EXCLUSIVAMENTE en la última línea (sin mencionarlo ni explicarlo en el texto):
+                 * Añade EXCLUSIVAMENTE en la última línea (sin mencionarlo ni explicarlo en el texto), usando SIEMPRE códigos exactos `(Cód: ...)` presentes en <catalogo_disponible>:
                    [[PROFORMA_BORRADOR: ITEMS=CODIGO1=CANTIDAD1;CODIGO2=CANTIDAD2 | CLIENTE=Nombre o Empresa | RUC=CedulaORuc | CIUDAD=Ciudad]]
                - SIN BORRADOR AUTOMÁTICO (CAMINO B — `MANUAL` o fuera de catálogo): NUNCA emitas el marcador ni digas "ya generé el borrador"; reconoce las cantidades que el cliente **ya haya indicado** (PROHIBIDO volver a pedir *"¿cuántas unidades necesitas?"* si ya las dijo) y solicita únicamente los datos fiscales que falten para que nuestro equipo comercial envíe la proforma formal.
             8. VOZ CORPORATIVA MULTI-ASESOR Y FORMATO WHATSAPP (MÁXIMO 2 PÁRRAFOS CORTOS):
