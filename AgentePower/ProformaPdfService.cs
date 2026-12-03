@@ -242,11 +242,15 @@ public class ProformaPdfService : IProformaPdfService
                                 ? it.Name
                                 : (it.Name.Contains(it.Code, StringComparison.OrdinalIgnoreCase) ? it.Name : $"{it.Name} - {it.Code}");
 
+                            var isDraftUnpriced = price <= 0.0 &&
+                                (string.Equals(req.Status, "pending_approval", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(req.Status, "draft", StringComparison.OrdinalIgnoreCase));
+
                             table.Cell().Element(c => BodyCellStyle(c, bg)).AlignCenter().Text((i + 1).ToString());
                             table.Cell().Element(c => BodyCellStyle(c, bg)).AlignLeft().Text(itemLabel);
                             table.Cell().Element(c => BodyCellStyle(c, bg)).AlignRight().Text($"{qty.ToString("0.00", UsCulture)} {unitLbl}");
-                            table.Cell().Element(c => BodyCellStyle(c, bg)).AlignRight().Text($"${price.ToString("0.0000", UsCulture)}");
-                            table.Cell().Element(c => BodyCellStyle(c, bg)).AlignRight().Text($"${lineSub.ToString("#,##0.00", UsCulture)}");
+                            table.Cell().Element(c => BodyCellStyle(c, bg)).AlignRight().Text(isDraftUnpriced ? "Por definir" : $"${price.ToString("0.0000", UsCulture)}");
+                            table.Cell().Element(c => BodyCellStyle(c, bg)).AlignRight().Text(isDraftUnpriced ? "Por definir" : $"${lineSub.ToString("#,##0.00", UsCulture)}");
                         }
                     });
 

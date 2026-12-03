@@ -1814,6 +1814,60 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     }
 
     /// <summary>
+    /// Actualiza in-place un borrador pendiente del sistema cuando el cliente aporta datos faltantes o modifica ítems en la conversación.
+    /// </summary>
+    public async Task<bool> UpdatePendingDraftAsync(
+        int quotationId,
+        string customerName,
+        string clientRuc,
+        string clientCity,
+        string itemsJson,
+        double subtotal,
+        double discount,
+        double ivaAmount,
+        double totalAmount,
+        string deliveryNote)
+    {
+        if (quotationId <= 0) return false;
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                UPDATE Quotations
+                SET CustomerName = @CustomerName,
+                    ClientRuc = @ClientRuc,
+                    ClientCity = @ClientCity,
+                    ItemsJson = @ItemsJson,
+                    Subtotal = @Subtotal,
+                    Discount = @Discount,
+                    IvaAmount = @IvaAmount,
+                    TotalAmount = @TotalAmount,
+                    DeliveryNote = @DeliveryNote
+                WHERE Id = @Id
+                  AND Status = 'pending_approval';
+            """;
+            cmd.Parameters.AddWithValue("@Id", quotationId);
+            cmd.Parameters.AddWithValue("@CustomerName", customerName);
+            cmd.Parameters.AddWithValue("@ClientRuc", clientRuc);
+            cmd.Parameters.AddWithValue("@ClientCity", clientCity);
+            cmd.Parameters.AddWithValue("@ItemsJson", itemsJson);
+            cmd.Parameters.AddWithValue("@Subtotal", subtotal);
+            cmd.Parameters.AddWithValue("@Discount", discount);
+            cmd.Parameters.AddWithValue("@IvaAmount", ivaAmount);
+            cmd.Parameters.AddWithValue("@TotalAmount", totalAmount);
+            cmd.Parameters.AddWithValue("@DeliveryNote", deliveryNote);
+            var affected = await cmd.ExecuteNonQueryAsync();
+            return affected > 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR UPDATE PENDING DRAFT] {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Telemetría de Demanda (con seudonimización LOPDP): Registra de forma asíncrona la consulta de los productos y familias.
     /// </summary>
     public async Task RecordSearchTelemetryAsync(IEnumerable<ProductRecord> products, string queryTerm, string? customerNumber)

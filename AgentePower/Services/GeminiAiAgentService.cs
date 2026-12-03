@@ -323,7 +323,7 @@ public sealed class GeminiAiAgentService(
                 var statusLabel = q.Status.ToLowerInvariant() switch
                 {
                     "sent" => string.IsNullOrWhiteSpace(q.ValidUntil) ? "VIGENTE (enviada)" : $"VIGENTE hasta {q.ValidUntil}",
-                    "pending_approval" => "BORRADOR por aprobar",
+                    "pending_approval" => "BORRADOR abierto en CRM (actualizable)",
                     "expired" => $"VENCIDA (perdió vigencia el {q.ValidUntil}) — NO confirmar precios ni condiciones anteriores sin revalidar",
                     "superseded" => "REEMPLAZADA por versión más reciente",
                     "won" => "GANADA (cerrada)",
@@ -331,7 +331,16 @@ public sealed class GeminiAiAgentService(
                     "rejected" => "DESCARTADA",
                     _ => q.Status
                 };
-                sb.AppendLine($"Proforma #{q.QuoteNumber} (v{q.Version}) | Estado: {statusLabel}");
+                if (string.Equals(q.Status, "pending_approval", StringComparison.OrdinalIgnoreCase))
+                {
+                    var itemsBrief = SummarizePendingItemsForPrompt(q.ItemsJson);
+                    var rucDisp = string.IsNullOrWhiteSpace(q.ClientRuc) ? "N/A" : q.ClientRuc;
+                    sb.AppendLine($"Proforma #{q.QuoteNumber} (v{q.Version}) | Estado: {statusLabel} | Datos actuales: Cliente={SecurityService.EscapeXmlDelimiters(q.CustomerName)} | CI/RUC={SecurityService.EscapeXmlDelimiters(rucDisp)} | Ciudad={SecurityService.EscapeXmlDelimiters(q.ClientCity)} | Ítems=[{SecurityService.EscapeXmlDelimiters(itemsBrief)}]");
+                }
+                else
+                {
+                    sb.AppendLine($"Proforma #{q.QuoteNumber} (v{q.Version}) | Estado: {statusLabel}");
+                }
             }
             if (!string.IsNullOrWhiteSpace(state.InternalNotes))
             {
@@ -355,12 +364,10 @@ public sealed class GeminiAiAgentService(
                         ? $" | ESTADO: DESCONTINUADO -> SUSTITUTO OFICIAL: {p.SubstituteCode}"
                         : " | ESTADO: DESCONTINUADO")
                     : "";
-                var draftModeInfo = !isDiscontinued
-                    ? $" | Unidad: {commercialUnit} | Borrador PDF automático: {(p.Price > 0.0 ? "SÍ" : "MANUAL (cotiza asesor)")}"
-                    : "";
+                var unitInfo = !isDiscontinued ? $" | Unidad: {commercialUnit}" : "";
                 var specsShort = TruncateField(p.TechnicalSpecs, 160);
                 var appShort = TruncateField(p.Application, 90);
-                sb.AppendLine($"- [{p.Brand} | {p.BusinessLine}] {p.Name} (Cód: {p.Code} | Serie: {p.Series}) | Familia: {p.Family}{vigenciaInfo}{draftModeInfo} | Specs: {specsShort} | Aplicación: {appShort}");
+                sb.AppendLine($"- [{p.Brand} | {p.BusinessLine}] {p.Name} (Cód: {p.Code} | Serie: {p.Series}) | Familia: {p.Family}{vigenciaInfo}{unitInfo} | Specs: {specsShort} | Aplicación: {appShort}");
             }
         }
         else
@@ -397,6 +404,35 @@ public sealed class GeminiAiAgentService(
         sb.AppendLine(sanitizedMessage);
         sb.AppendLine("</user_message>");
         return sb.ToString();
+    }
+
+    private static string SummarizePendingItemsForPrompt(string? itemsJson)
+    {
+        if (string.IsNullOrWhiteSpace(itemsJson)) return "sin ítems";
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(itemsJson);
+            if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Array) return "sin ítems";
+            var parts = new List<string>();
+            foreach (var el in doc.RootElement.EnumerateArray().Take(6))
+            {
+                var code = el.TryGetProperty("code", out var c) ? c.GetString() : (el.TryGetProperty("Code", out var c2) ? c2.GetString() : "S/C");
+                var name = el.TryGetProperty("name", out var n) ? n.GetString() : (el.TryGetProperty("Name", out var n2) ? n2.GetString() : "");
+                var qty = el.TryGetProperty("quantity", out var q) && q.TryGetDouble(out var qv)
+                    ? qv
+                    : (el.TryGetProperty("Quantity", out var q2) && q2.TryGetDouble(out var qv2) ? qv2 : 1);
+                var unit = el.TryGetProperty("unit", out var u) ? u.GetString() : (el.TryGetProperty("Unit", out var u2) ? u2.GetString() : "Unid.");
+                var label = !string.IsNullOrWhiteSpace(code) && !code.Equals("S/C", StringComparison.OrdinalIgnoreCase)
+                    ? $"{code} ({name})"
+                    : (name ?? "Producto");
+                parts.Add($"{label} x{qty:0.##} {unit}");
+            }
+            return parts.Count > 0 ? string.Join("; ", parts) : "sin ítems";
+        }
+        catch
+        {
+            return "ítems registrados";
+        }
     }
 
     private static string BuildSystemInstruction(
@@ -471,16 +507,18 @@ public sealed class GeminiAiAgentService(
                  * Si solicitan **contactores** sin indicar voltaje de bobina, confirma disponibilidad comercial y consulta el **voltaje de bobina** (`24V`, `110V`, `220V`) antes o junto con los datos de proforma.
                  * Si solicitan un **arranque estrella-triángulo** (ej. motor 15 HP 440V), confirma brevemente los elementos del conjunto (**3 contactores + 1 relé térmico + temporizador estrella-triángulo**) y consulta el **voltaje de bobina de mando** (`110V`/`220V`/`440V`) en ≤ 2 párrafos.
                - Si un producto aparece marcado `DESCONTINUADO`, infórmalo y ofrece su `SUSTITUTO OFICIAL`.
-            7. PROFORMA PDF BORRADOR EN 2 PASOS (USO INTERNO SIN PRECIOS EN CHAT):
-               - PASO 1 (PEDIR DATOS PRIMERO): Si el cliente solicita cotizar ítems vigentes con `Borrador PDF automático: SÍ`, pero en <historial_reciente>, <contexto_crm> y <user_message> AÚN FALTAN **Cantidad** o datos fiscales básicos (**Nombre o Razón Social**, **Cédula/RUC** o **Ciudad**):
-                 * Confirma brevemente el producto/código (sin precios ni repetir especificaciones extensas ya dadas) y solicita en UNA sola pregunta concreta únicamente los datos que falten (en trato de **usted**). Si `<contexto_crm>` ya muestra `Datos fiscales registrados previamente`, consulta si emitimos la nueva proforma con esos mismos datos (misma razón social/cédula o RUC/ciudad) en lugar de pedirlos desde cero.
-                 * ESTÁ PROHIBIDO emitir el marcador y PROHIBIDO decir "ya generé el borrador" mientras falten esos datos.
-               - PASO 2 (GENERAR BORRADOR COMPLETO): Cuando el cliente ya indicó **cantidad + cliente** (o confirmó los datos fiscales previos) para códigos con `Borrador PDF automático: SÍ`:
-                 * Confirma directamente en primera persona plural y trato de **usted** que **hemos remitido su solicitud a revisión de nuestro equipo comercial** para validar disponibilidad, condiciones y enviarle la proforma formal a la brevedad.
-                 * PROHIBIDO preguntar *"¿deseas que agregue...?"* o volver a preguntar variantes ya elegidas (si ya indicó un código exacto como `FDA-015`, confirma la americana sin repreguntar *"¿USA o ESCO?"*).
-                 * Añade EXCLUSIVAMENTE en la última línea (sin mencionarlo ni explicarlo en el texto), usando SIEMPRE códigos exactos `(Cód: ...)` presentes en <catalogo_disponible>:
-                   [[PROFORMA_BORRADOR: ITEMS=CODIGO1=CANTIDAD1;CODIGO2=CANTIDAD2 | CLIENTE=Nombre o Empresa | RUC=CedulaORuc | CIUDAD=Ciudad]]
-               - SIN BORRADOR AUTOMÁTICO (CAMINO B — `MANUAL` o fuera de catálogo): NUNCA emitas el marcador ni digas "ya generé el borrador"; reconoce las cantidades que el cliente **ya haya indicado** (PROHIBIDO volver a pedir *"¿cuántas unidades requiere?"* si ya las indicó) y si aún falta algún dato fiscal (por ejemplo la ciudad de entrega), solicítalo brevemente; cuando los datos estén completos, confirma de manera sobria y profesional que nuestro equipo comercial emitirá y le enviará la proforma formal a la brevedad, quedando a su disposición sin preguntas bruscas ni cross-sell forzado (ej. NUNCA cierres preguntando *"¿requieres algún otro componente para tu tablero?"*).
+            7. PROFORMA BORRADOR ÁGIL EN CRM (CATÁLOGO Y FUERA DE CATÁLOGO):
+               - **REQUISITOS MÍNIMOS REDUCIDOS:** Genera el marcador `[[PROFORMA_BORRADOR: ...]]` tan pronto el cliente identifique **al menos 1 producto** (exista o no en `<catalogo_disponible>`) **Y** manifieste intención de cotizar/proformar **o** indique una cantidad o datos del cliente. **NO esperes** a tener todos los datos fiscales (si faltan nombre/empresa, cédula/RUC o ciudad, coloca `POR DEFINIR` en esos campos del marcador y solicítalos brevemente en tu respuesta).
+               - **CUÁNDO NO EMITIR EL MARCADOR:** Únicamente ante saludos simples o preguntas puramente informativas/exploratorias donde el cliente aún no pide cotizar ni indica cantidad (ej. *"¿manejan contactores Schneider?"* sin solicitar cotización o proforma).
+               - **CÓMO FORMATEAR `ITEMS` EN EL MARCADOR:**
+                 * Si el producto coincide con un `(Cód: ...)` de `<catalogo_disponible>`: usa el código exacto `CODIGO=CANTIDAD` (ej. `FDA-015=20`).
+                 * Si el producto **NO existe** en `<catalogo_disponible>` (o el cliente pidió una referencia exacta distinta a las listadas): inclúyelo igualmente usando `REFERENCIA_O_SC~Nombre técnico limpio~Unidad=CANTIDAD` (ej. `LC1D09BL~Contactor Schneider Electric TeSys D 9A 24VDC~Unid.=10` o `S/C~Sensor fotoeléctrico Omron 24VDC~Unid.=4`), usando el nombre dado por el cliente o una versión técnica corregida/clara.
+                 * Si el cliente pidió proformar explícitamente un producto sin decir cantidad, usa `=1` en el marcador y consúltale la cantidad en el texto.
+                 * Añade EXCLUSIVAMENTE en la última línea (sin mencionarlo ni explicarlo en el texto visible):
+                   `[[PROFORMA_BORRADOR: ITEMS=ITEM1;ITEM2 | CLIENTE=Nombre o POR DEFINIR | RUC=CedulaORuc o POR DEFINIR | CIUDAD=Ciudad o POR DEFINIR]]`
+               - **ACTUALIZACIÓN SIN DUPLICADOS:** Si `<contexto_crm>` ya muestra un `BORRADOR abierto en CRM (actualizable)` y el cliente envía datos fiscales faltantes (nombre, cédula/RUC, ciudad) o agrega/cambia productos o cantidades, vuelve a emitir el marcador completo combinando los ítems vigentes y los datos actualizados para enriquecer ese mismo borrador.
+               - **RESPUESTA VISIBLE AL CLIENTE:** Confirma con sobriedad ejecutiva (en trato de **usted**, sin precios, sin repetir especificaciones largas ni prometer stock inmediato) que hemos registrado la solicitud para su proforma formal; si faltan datos fiscales (razón social/nombre, cédula o RUC, ciudad), solicita únicamente los faltantes en una sola pregunta breve; cuando estén completos, confirma que nuestro equipo comercial validará disponibilidad y condiciones para remitírsela a la brevedad (sin cross-sell forzado).
+               - PROHIBIDO preguntar *"¿deseas que agregue...?"* o volver a preguntar variantes ya elegidas (si ya indicó `FDA-015`, registra la americana sin repreguntar *"¿USA o ESCO?"*).
             8. VOZ CORPORATIVA MULTI-ASESOR Y FORMATO WHATSAPP (MÁXIMO 2 PÁRRAFOS CORTOS):
                - Habla en **primera persona plural corporativa** (*"en Power ElectriMK validamos / nuestro equipo comercial revisa..."*) y trato de **usted**. PROHIBIDO mencionar *"Ing. Kely"* o nombres de asesores en respuestas rutinarias; indica a nuestra asesora **Ing. Kely Pacalla** ÚNICAMENTE si el cliente solicita hablar expresamente con un asesor humano.
                - Mantén cada respuesta en **máximo 2 párrafos cortos (~30-60 palabras total)** salvo listados de múltiples ítems.

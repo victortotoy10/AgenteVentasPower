@@ -97,6 +97,17 @@ public interface IQuotationStore
         string? deliveryNote = null,
         int? validityDays = null,
         string? lostReason = null);
+    Task<bool> UpdatePendingDraftAsync(
+        int quotationId,
+        string customerName,
+        string clientRuc,
+        string clientCity,
+        string itemsJson,
+        double subtotal,
+        double discount,
+        double ivaAmount,
+        double totalAmount,
+        string deliveryNote);
     Task UpdateQuotationOutcomeAsync(int quotationId, string newStatus, double? totalAmount = null, string? lostReason = null);
     Task<int> ExpireOverdueQuotationsAsync();
     Task<double> RecalculateOpenDealValueAsync(string customerNumber);
