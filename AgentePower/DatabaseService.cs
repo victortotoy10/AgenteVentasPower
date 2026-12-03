@@ -56,6 +56,14 @@ public record PendingLeadInfo(
     string LastMessageAt
 );
 
+public record AdvisorProfile(
+    string PhoneNumber,
+    string Name,
+    string Role,
+    double MaxDiscountPercent,
+    bool IsActive
+);
+
 /// <summary>
 /// Entidad de producto técnico industrial optimizada para Compras y Técnicos (Sin precios).
 /// </summary>
@@ -82,7 +90,7 @@ public record ProductRecord(
     public string Category => Family;
 }
 
-public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStore
+public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStore, IAdvisorStore
 {
     private readonly string _connectionString;
 
@@ -351,6 +359,74 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             backfillCmd.ExecuteNonQuery();
         }
         catch { }
+
+        using var advisorSchemaCmd = connection.CreateCommand();
+        advisorSchemaCmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS Advisors (
+                PhoneNumber TEXT PRIMARY KEY,
+                Name TEXT NOT NULL,
+                Role TEXT DEFAULT 'advisor',
+                MaxDiscountPercent REAL DEFAULT 20.0,
+                IsActive INTEGER DEFAULT 1,
+                CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS CommandAuditLog (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                AdvisorPhone TEXT NOT NULL,
+                AdvisorName TEXT,
+                AdvisorRole TEXT,
+                Command TEXT NOT NULL,
+                RawText TEXT,
+                TargetCustomer TEXT,
+                QuoteNumber TEXT,
+                Success INTEGER DEFAULT 1,
+                ResultSummary TEXT,
+                CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+        """;
+        advisorSchemaCmd.ExecuteNonQuery();
+
+        var primaryAdv = AgentOptions.NormalizeEcuadorPhone(
+            Environment.GetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER") ?? "593998089908");
+        var supervisors = AgentOptions.ParsePhoneSet(Environment.GetEnvironmentVariable("SUPERVISOR_WHATSAPP_NUMBERS"));
+        var extraAdvisors = AgentOptions.ParsePhoneSet(Environment.GetEnvironmentVariable("ADDITIONAL_ADVISOR_NUMBERS"));
+        var advMax = double.TryParse(Environment.GetEnvironmentVariable("ADVISOR_MAX_DISCOUNT_PCT"), NumberStyles.Any, CultureInfo.InvariantCulture, out var pAdv) && pAdv >= 0
+            ? Math.Clamp(pAdv, 0, 50)
+            : 20.0;
+        var supMax = double.TryParse(Environment.GetEnvironmentVariable("SUPERVISOR_MAX_DISCOUNT_PCT"), NumberStyles.Any, CultureInfo.InvariantCulture, out var pSup) && pSup >= 0
+            ? Math.Clamp(pSup, 0, 80)
+            : 50.0;
+
+        void SeedAdvisor(string phone, string name, string role, double maxDisc)
+        {
+            if (string.IsNullOrWhiteSpace(phone)) return;
+            using var seedAdvCmd = connection.CreateCommand();
+            seedAdvCmd.CommandText = """
+                INSERT OR IGNORE INTO Advisors (PhoneNumber, Name, Role, MaxDiscountPercent, IsActive)
+                VALUES (@Phone, @Name, @Role, @MaxDisc, 1);
+            """;
+            seedAdvCmd.Parameters.AddWithValue("@Phone", phone);
+            seedAdvCmd.Parameters.AddWithValue("@Name", name);
+            seedAdvCmd.Parameters.AddWithValue("@Role", role);
+            seedAdvCmd.Parameters.AddWithValue("@MaxDisc", maxDisc);
+            seedAdvCmd.ExecuteNonQuery();
+        }
+
+        if (!string.IsNullOrWhiteSpace(primaryAdv))
+        {
+            var isSup = supervisors.Contains(primaryAdv);
+            SeedAdvisor(primaryAdv, "Ing. Kely Pacalla", isSup ? "supervisor" : "advisor", isSup ? supMax : advMax);
+        }
+        foreach (var extraPhone in extraAdvisors)
+        {
+            var isSup = supervisors.Contains(extraPhone);
+            SeedAdvisor(extraPhone, $"Asesor {extraPhone[^4..]}", isSup ? "supervisor" : "advisor", isSup ? supMax : advMax);
+        }
+        foreach (var supPhone in supervisors)
+        {
+            SeedAdvisor(supPhone, $"Supervisor {supPhone[^4..]}", "supervisor", supMax);
+        }
 
         // 5. Sembrar catálogo inicial verificado de las 6 líneas clave
         SeedCatalogIfEmpty(connection);
@@ -1628,6 +1704,40 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     }
 
     /// <summary>
+    /// Lista las proformas enviadas que siguen vigentes (Status='sent' y no vencidas).
+    /// </summary>
+    public async Task<List<QuotationRecord>> GetActiveSentQuotationsAsync(string? customerNumber = null, int limit = 20)
+    {
+        var list = new List<QuotationRecord>();
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = $"""
+                SELECT {QuotationSelectColumns}
+                FROM Quotations
+                WHERE Status = 'sent'
+                  AND (ValidUntil IS NULL OR ValidUntil >= CURRENT_TIMESTAMP)
+                  AND (@CustomerNumber = '' OR CustomerNumber = @CustomerNumber)
+                ORDER BY CreatedAt DESC, Id DESC
+                LIMIT @Limit;
+            """;
+            cmd.Parameters.AddWithValue("@CustomerNumber", (customerNumber ?? string.Empty).Trim());
+            cmd.Parameters.AddWithValue("@Limit", limit);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                list.Add(ReadQuotationRecord(reader));
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR PROFORMAS VIGENTES] {ex.Message}");
+        }
+        return list;
+    }
+
+    /// <summary>
     /// Transiciona atómicamente el estado de una proforma (ej. pending_approval -> sent/rejected) para evitar envíos duplicados.
     /// </summary>
     public async Task<bool> TryTransitionQuotationStatusAsync(
@@ -1640,7 +1750,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         double? totalAmount = null,
         string? advisorName = null,
         string? deliveryNote = null,
-        int? validityDays = null)
+        int? validityDays = null,
+        string? lostReason = null)
     {
         if (string.IsNullOrWhiteSpace(quoteNumber)) return false;
         try
@@ -1657,6 +1768,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     AdvisorName = COALESCE(@AdvisorName, AdvisorName),
                     DeliveryNote = COALESCE(@DeliveryNote, DeliveryNote),
                     ValidityDays = COALESCE(@ValidityDays, ValidityDays),
+                    LostReason = COALESCE(@LostReason, LostReason),
                     ValidUntil = CASE
                         WHEN @NewStatus = 'sent' THEN datetime('now', '+' || CAST(COALESCE(@ValidityDays, ValidityDays, 7) AS TEXT) || ' days')
                         ELSE ValidUntil
@@ -1678,6 +1790,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             cmd.Parameters.AddWithValue("@AdvisorName", (object?)advisorName ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@DeliveryNote", (object?)deliveryNote ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@ValidityDays", validityDays.HasValue ? Math.Clamp(validityDays.Value, 1, 90) : DBNull.Value);
+            cmd.Parameters.AddWithValue("@LostReason", string.IsNullOrWhiteSpace(lostReason) ? DBNull.Value : lostReason.Trim());
             var affected = await cmd.ExecuteNonQueryAsync();
             return affected > 0;
         }
@@ -2146,6 +2259,139 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         catch (Exception ex)
         {
             Console.WriteLine($"[AVISO ADVANCE STAGE] {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Obtiene la fecha UTC del último mensaje enviado por el cliente para evaluar la ventana de 24h de Meta WhatsApp.
+    /// </summary>
+    public async Task<DateTime?> GetLastCustomerMessageAtAsync(string customerNumber)
+    {
+        if (string.IsNullOrWhiteSpace(customerNumber)) return null;
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT MAX(CreatedAt)
+                FROM ChatHistory
+                WHERE CustomerNumber = @Num AND Role = 'user';
+            """;
+            cmd.Parameters.AddWithValue("@Num", customerNumber);
+            var obj = await cmd.ExecuteScalarAsync();
+            if (obj == null || obj == DBNull.Value) return null;
+            if (DateTime.TryParse(obj.ToString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dt))
+            {
+                return dt;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO LAST USER MSG] {ex.Message}");
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Verifica si un número de WhatsApp corresponde a un asesor/supervisor autorizado y retorna su perfil y límites.
+    /// </summary>
+    public async Task<AdvisorProfile?> GetAuthorizedAdvisorAsync(string phoneNumber)
+    {
+        var norm = AgentOptions.NormalizeEcuadorPhone(phoneNumber);
+        if (string.IsNullOrWhiteSpace(norm)) return null;
+
+        var supervisors = AgentOptions.ParsePhoneSet(Environment.GetEnvironmentVariable("SUPERVISOR_WHATSAPP_NUMBERS"));
+        var extraAdvisors = AgentOptions.ParsePhoneSet(Environment.GetEnvironmentVariable("ADDITIONAL_ADVISOR_NUMBERS"));
+        var primaryAdv = AgentOptions.NormalizeEcuadorPhone(Environment.GetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER") ?? "");
+        var advMax = double.TryParse(Environment.GetEnvironmentVariable("ADVISOR_MAX_DISCOUNT_PCT"), NumberStyles.Any, CultureInfo.InvariantCulture, out var pAdv) && pAdv >= 0
+            ? Math.Clamp(pAdv, 0, 50)
+            : 20.0;
+        var supMax = double.TryParse(Environment.GetEnvironmentVariable("SUPERVISOR_MAX_DISCOUNT_PCT"), NumberStyles.Any, CultureInfo.InvariantCulture, out var pSup) && pSup >= 0
+            ? Math.Clamp(pSup, 0, 80)
+            : 50.0;
+
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT PhoneNumber, Name, COALESCE(Role, 'advisor'), COALESCE(MaxDiscountPercent, 20.0), COALESCE(IsActive, 1)
+                FROM Advisors
+                WHERE PhoneNumber = @Phone AND COALESCE(IsActive, 1) = 1
+                LIMIT 1;
+            """;
+            cmd.Parameters.AddWithValue("@Phone", norm);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            if (await reader.ReadAsync())
+            {
+                var dbRole = reader.GetString(2);
+                var dbMax = reader.GetDouble(3);
+                if (supervisors.Contains(norm) && !string.Equals(dbRole, "supervisor", StringComparison.OrdinalIgnoreCase))
+                {
+                    dbRole = "supervisor";
+                    dbMax = Math.Max(dbMax, supMax);
+                }
+                return new AdvisorProfile(
+                    PhoneNumber: reader.GetString(0),
+                    Name: reader.GetString(1),
+                    Role: dbRole,
+                    MaxDiscountPercent: dbMax,
+                    IsActive: reader.GetInt32(4) != 0);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO GET ADVISOR] {ex.Message}");
+        }
+
+        if (supervisors.Contains(norm))
+        {
+            return new AdvisorProfile(norm, norm == primaryAdv ? "Ing. Kely Pacalla" : $"Supervisor {norm[^4..]}", "supervisor", supMax, true);
+        }
+        if (norm == primaryAdv || extraAdvisors.Contains(norm))
+        {
+            return new AdvisorProfile(norm, norm == primaryAdv ? "Ing. Kely Pacalla" : $"Asesor {norm[^4..]}", "advisor", advMax, true);
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Registra cada ejecución de comando rápido en la tabla CommandAuditLog para trazabilidad y control comercial.
+    /// </summary>
+    public async Task RecordCommandAuditAsync(
+        string advisorPhone,
+        string advisorName,
+        string advisorRole,
+        string command,
+        string rawText,
+        string? targetCustomer,
+        string? quoteNumber,
+        bool success,
+        string resultSummary)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO CommandAuditLog
+                (AdvisorPhone, AdvisorName, AdvisorRole, Command, RawText, TargetCustomer, QuoteNumber, Success, ResultSummary)
+                VALUES (@Phone, @Name, @Role, @Cmd, @Raw, @Target, @Quote, @Success, @Summary);
+            """;
+            cmd.Parameters.AddWithValue("@Phone", advisorPhone);
+            cmd.Parameters.AddWithValue("@Name", advisorName);
+            cmd.Parameters.AddWithValue("@Role", advisorRole);
+            cmd.Parameters.AddWithValue("@Cmd", command);
+            cmd.Parameters.AddWithValue("@Raw", rawText.Length > 400 ? rawText[..400] : rawText);
+            cmd.Parameters.AddWithValue("@Target", (object?)targetCustomer ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@Quote", (object?)quoteNumber ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@Success", success ? 1 : 0);
+            cmd.Parameters.AddWithValue("@Summary", resultSummary.Length > 400 ? resultSummary[..400] : resultSummary);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO AUDIT LOG] {ex.Message}");
         }
     }
 }

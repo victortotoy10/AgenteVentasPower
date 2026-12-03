@@ -114,8 +114,17 @@ public sealed class QuotationApprovalService(
     public async Task<QuotationActionResult> ApproveAndSendAsync(
         string quoteNumber,
         double discountPercent,
-        string? customDeliveryNote = null)
+        string? customDeliveryNote = null,
+        double maxDiscountPercent = 50.0,
+        string? approverName = null)
     {
+        if (discountPercent < 0 || discountPercent > maxDiscountPercent)
+        {
+            return new QuotationActionResult(
+                false,
+                $"🚫 Descuento *{discountPercent:0.##}%* supera tu tope autorizado (*{maxDiscountPercent:0.##}%* máx.). Ajusta el porcentaje o solicita autorización de supervisión / CRM.");
+        }
+
         await quotationStore.ExpireOverdueQuotationsAsync();
         var q = await quotationStore.GetQuotationByNumberAsync(quoteNumber);
         if (q == null)
@@ -147,7 +156,8 @@ public sealed class QuotationApprovalService(
             return new QuotationActionResult(false, $"❌ La proforma *#{q.QuoteNumber}* no contiene ítems válidos.");
         }
 
-        var pct = Math.Clamp(discountPercent, 0.0, 60.0);
+        var pct = Math.Clamp(discountPercent, 0.0, maxDiscountPercent);
+        var effectiveAdvisor = string.IsNullOrWhiteSpace(approverName) ? "Ing. Kely Pacalla" : approverName.Trim();
         var deliveryNote = string.IsNullOrWhiteSpace(customDeliveryNote) ? "TIEMPO DE ENTREGA INMEDIATO" : customDeliveryNote.Trim();
         var validityDays = q.ValidityDays > 0 ? Math.Clamp(q.ValidityDays, 1, 90) : options.ProformaValidityDays;
         var validUntilDisplay = DateTime.UtcNow.AddHours(-5).AddDays(validityDays).ToString("dd/MM/yyyy");
@@ -166,7 +176,7 @@ public sealed class QuotationApprovalService(
             DeliveryNote: deliveryNote,
             Warranty: "12 MESES",
             PaymentTerms: q.PaymentTerms,
-            AdvisorName: "Ing. Kely Pacalla",
+            AdvisorName: effectiveAdvisor,
             Status: "sent",
             ValidityDays: validityDays,
             Version: q.Version
@@ -182,7 +192,7 @@ public sealed class QuotationApprovalService(
             discount: totals.Discount,
             ivaAmount: totals.Iva15,
             totalAmount: totals.Total,
-            advisorName: "Ing. Kely Pacalla",
+            advisorName: effectiveAdvisor,
             deliveryNote: deliveryNote,
             validityDays: validityDays);
 
@@ -211,7 +221,7 @@ public sealed class QuotationApprovalService(
         return new QuotationActionResult(true, advisorResult, totals.Total, sent ? "sent_to_whatsapp" : "stored_locally");
     }
 
-    public async Task<QuotationActionResult> RejectAsync(string quoteNumber)
+    public async Task<QuotationActionResult> RejectAsync(string quoteNumber, string? reason = null)
     {
         var q = await quotationStore.GetQuotationByNumberAsync(quoteNumber);
         if (q == null)
@@ -223,10 +233,12 @@ public sealed class QuotationApprovalService(
             return new QuotationActionResult(false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya está en estado `{q.Status}`.");
         }
 
+        var cleanReason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim();
         var transitioned = await quotationStore.TryTransitionQuotationStatusAsync(
             quoteNumber: q.QuoteNumber,
             expectedStatus: "pending_approval",
-            newStatus: "rejected");
+            newStatus: "rejected",
+            lostReason: cleanReason);
 
         if (!transitioned)
         {
@@ -236,7 +248,8 @@ public sealed class QuotationApprovalService(
         await quotationStore.RecalculateOpenDealValueAsync(q.CustomerNumber);
         var targetStage = await ResolveActivePipelineStageAsync(q.CustomerNumber, "quote_requested");
         await conversationStore.SetConversationStateAsync(q.CustomerNumber, botActive: false, priority: "high", stage: targetStage);
-        return new QuotationActionResult(true, $"🗑️ Borrador *#{q.QuoteNumber}* descartado (no enviado al cliente). Puedes responder o emitir una nueva desde el CRM para `{q.CustomerNumber}`.");
+        var reasonTxt = string.IsNullOrWhiteSpace(cleanReason) ? "" : $" (Motivo: _{cleanReason}_)";
+        return new QuotationActionResult(true, $"🗑️ Borrador *#{q.QuoteNumber}* descartado{reasonTxt} (no enviado al cliente). Puedes responder o emitir una nueva desde el CRM para `{q.CustomerNumber}`.");
     }
 
     private async Task<string> ResolveActivePipelineStageAsync(string customerNumber, string fallbackStage)
@@ -251,7 +264,8 @@ public sealed class QuotationApprovalService(
         string customerOrQuote,
         bool isWon,
         double? finalAmount = null,
-        string? lostReason = null)
+        string? lostReason = null,
+        bool confirmExpired = false)
     {
         var raw = (customerOrQuote ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(raw))
@@ -291,6 +305,18 @@ public sealed class QuotationApprovalService(
         }
 
         var targetQuote = explicitQuote ?? activeOpenQuotes.FirstOrDefault() ?? recentQuotes.FirstOrDefault();
+
+        var isExpiredQuote = targetQuote != null &&
+            string.Equals(targetQuote.Status, "expired", StringComparison.OrdinalIgnoreCase);
+        if (isWon && isExpiredQuote && !confirmExpired)
+        {
+            var validUntilTxt = string.IsNullOrWhiteSpace(targetQuote!.ValidUntil) ? "su fecha límite" : targetQuote.ValidUntil;
+            return new QuotationActionResult(
+                false,
+                $"⏰ La proforma *#{targetQuote.QuoteNumber}* venció el *{validUntilTxt}*.\nSi el cliente pagó con autorización previa, confirma explícitamente con:\n`/ganada {targetQuote.QuoteNumber} confirmar`",
+                targetQuote.TotalAmount,
+                "expired_requires_confirmation");
+        }
 
         var effectiveAmount = finalAmount.HasValue && finalAmount.Value >= 0
             ? finalAmount.Value
@@ -337,8 +363,12 @@ public sealed class QuotationApprovalService(
             ? $" Quedan *{remainingOpenQuotes.Count}* proforma(s) abierta(s) en negociación."
             : string.Empty;
 
+        var expiredNote = isWon && isExpiredQuote && confirmExpired
+            ? " _(proforma vencida confirmada)_"
+            : string.Empty;
+
         var message = isWon
-            ? $"🏆 *Venta Ganada* registrada para *{state.Name}* (`{targetNumber}`){quoteLabel} por *${effectiveAmount:0.00} USD*.{remainingNote}"
+            ? $"🏆 *Venta Ganada* registrada para *{state.Name}* (`{targetNumber}`){quoteLabel} por *${effectiveAmount:0.00} USD*{expiredNote}.{remainingNote}"
             : $"📌 Oportunidad marcada como *Perdida* para *{state.Name}* (`{targetNumber}`){quoteLabel}{(string.IsNullOrWhiteSpace(lostReason) ? "" : $" — Motivo: _{lostReason.Trim()}_")}.{remainingNote}";
 
         return new QuotationActionResult(true, message, effectiveAmount, outcomeStatus);

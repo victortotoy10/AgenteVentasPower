@@ -33,7 +33,37 @@ public sealed class AgentOptions
 
     public string AdvisorWhatsAppNumber { get; } = NormalizeEcuadorPhone(
         Environment.GetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER") ?? "593998089908");
+    public double AdvisorMaxDiscountPercent { get; } = double.TryParse(
+        Environment.GetEnvironmentVariable("ADVISOR_MAX_DISCOUNT_PCT"),
+        System.Globalization.NumberStyles.Any,
+        System.Globalization.CultureInfo.InvariantCulture,
+        out var parsedAdvDisc) && parsedAdvDisc >= 0
+        ? Math.Clamp(parsedAdvDisc, 0, 50)
+        : 20.0;
+    public double SupervisorMaxDiscountPercent { get; } = double.TryParse(
+        Environment.GetEnvironmentVariable("SUPERVISOR_MAX_DISCOUNT_PCT"),
+        System.Globalization.NumberStyles.Any,
+        System.Globalization.CultureInfo.InvariantCulture,
+        out var parsedSupDisc) && parsedSupDisc >= 0
+        ? Math.Clamp(parsedSupDisc, 0, 80)
+        : 50.0;
+    public HashSet<string> SupervisorWhatsAppNumbers { get; } = ParsePhoneSet(
+        Environment.GetEnvironmentVariable("SUPERVISOR_WHATSAPP_NUMBERS"));
+    public HashSet<string> AdditionalAdvisorNumbers { get; } = ParsePhoneSet(
+        Environment.GetEnvironmentVariable("ADDITIONAL_ADVISOR_NUMBERS"));
     public string AdvisorTemplateName { get; } = (Environment.GetEnvironmentVariable("ADVISOR_TEMPLATE_NAME") ?? "").Trim();
+
+    public static HashSet<string> ParsePhoneSet(string? rawCsv)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(rawCsv)) return set;
+        foreach (var token in rawCsv.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var norm = NormalizeEcuadorPhone(token);
+            if (!string.IsNullOrWhiteSpace(norm)) set.Add(norm);
+        }
+        return set;
+    }
     public string AdvisorTemplateLang { get; } = (Environment.GetEnvironmentVariable("ADVISOR_TEMPLATE_LANG") ?? "es").Trim();
     public string CrmBaseUrl { get; } = (Environment.GetEnvironmentVariable("CRM_BASE_URL") ?? "https://crm.powerelectrimk.com").TrimEnd('/');
     public string InternalApiKey { get; } = Environment.GetEnvironmentVariable("INTERNAL_API_KEY") ?? "";

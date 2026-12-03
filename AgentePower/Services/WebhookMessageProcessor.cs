@@ -7,6 +7,7 @@ namespace AgentePower.Services;
 /// </summary>
 public sealed class WebhookMessageProcessor(
     IConversationStore conversationStore,
+    IAdvisorStore advisorStore,
     ISecurityService securityService,
     IWhatsAppClient whatsAppClient,
     IMediaStorageService mediaStorage,
@@ -22,16 +23,16 @@ public sealed class WebhookMessageProcessor(
         var numeroCliente = message.From;
         if (string.IsNullOrWhiteSpace(numeroCliente)) return;
 
-        var esAsesora = !string.IsNullOrWhiteSpace(options.AdvisorWhatsAppNumber) &&
-                        AgentOptions.NormalizeEcuadorPhone(numeroCliente) == options.AdvisorWhatsAppNumber;
+        var advisor = await advisorStore.GetAuthorizedAdvisorAsync(numeroCliente);
+        var esAsesora = advisor != null;
 
-        // 1. Comandos rápidos de la Ing. Kely desde su WhatsApp autorizado
-        if (esAsesora && message.Type == "text" && message.Text != null)
+        // 1. Comandos rápidos desde WhatsApp autorizado de asesores / supervisión (cola compartida)
+        if (advisor != null && message.Type == "text" && message.Text != null)
         {
             var cmdText = (message.Text.Body ?? string.Empty).Trim();
             if (cmdText.StartsWith('/'))
             {
-                await advisorCommands.ExecuteAsync(numeroCliente, cmdText);
+                await advisorCommands.ExecuteAsync(advisor, cmdText);
                 return;
             }
         }

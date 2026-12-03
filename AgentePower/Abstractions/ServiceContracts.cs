@@ -37,8 +37,24 @@ public interface IConversationStore
     Task<string?> ResolveCustomerNumberAsync(string inputNumber);
     Task<List<string>> GetInactiveBotSessionsAsync(int inactivityMinutes, string? excludeNumber = null);
     Task MarkInactivityNudgeSentAsync(string customerNumber);
+    Task<DateTime?> GetLastCustomerMessageAtAsync(string customerNumber);
     Task SaveMessageAsync(string customerNumber, string role, string message, string? mediaUrl = null, string? mediaType = null);
     Task<List<ChatRecord>> GetRecentHistoryAsync(string customerNumber, int limit = 6);
+}
+
+public interface IAdvisorStore
+{
+    Task<AdvisorProfile?> GetAuthorizedAdvisorAsync(string phoneNumber);
+    Task RecordCommandAuditAsync(
+        string advisorPhone,
+        string advisorName,
+        string advisorRole,
+        string command,
+        string rawText,
+        string? targetCustomer,
+        string? quoteNumber,
+        bool success,
+        string resultSummary);
 }
 
 public interface IQuotationStore
@@ -67,6 +83,7 @@ public interface IQuotationStore
     Task<QuotationRecord?> GetLatestQuotationForCustomerAsync(string customerNumber);
     Task<List<QuotationRecord>> GetRecentQuotationsForCustomerAsync(string customerNumber, int limit = 5);
     Task<List<QuotationRecord>> GetPendingApprovalQuotationsAsync(string? customerNumber = null, int limit = 20);
+    Task<List<QuotationRecord>> GetActiveSentQuotationsAsync(string? customerNumber = null, int limit = 20);
     Task<bool> TryTransitionQuotationStatusAsync(
         string quoteNumber,
         string expectedStatus,
@@ -77,7 +94,8 @@ public interface IQuotationStore
         double? totalAmount = null,
         string? advisorName = null,
         string? deliveryNote = null,
-        int? validityDays = null);
+        int? validityDays = null,
+        string? lostReason = null);
     Task UpdateQuotationOutcomeAsync(int quotationId, string newStatus, double? totalAmount = null, string? lostReason = null);
     Task<int> ExpireOverdueQuotationsAsync();
     Task<double> RecalculateOpenDealValueAsync(string customerNumber);

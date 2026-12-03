@@ -193,8 +193,7 @@ Para distinguir sin ambigüedad qué proformas están activas, cuáles perdieron
 ---
 
 ### Estado de implementación post-QA
-- **Implementadas (Mejoras #1–#16):** aplicadas en `AgentePower` (`AgentOptions`, `DatabaseService`, `QuotationApprovalService`, `GeminiAiAgentService`) y `CRM` (`/pipeline` columna *Venta Ganada* sincronizada con `Quotations.Status = 'won'`).
-- **Diferidas por solicitud del usuario (Comandos de asesores):**
-  - **Mejora #17:** bloquear o pedir confirmación explícita en `/ganada <num>` sobre proformas `expired`.
-  - **Mejora #18:** ampliar `/proformas` para mostrar borradores `pending_approval` y proformas vigentes `sent`.
+- **Implementadas (Mejoras #1–#18):**
+  - **Mejoras #1–#16:** aplicadas en `AgentePower` (`AgentOptions`, `DatabaseService`, `QuotationApprovalService`, `GeminiAiAgentService`) y `CRM` (`/pipeline` columna *Venta Ganada* sincronizada con `Quotations.Status = 'won'`).
+  - **Mejoras #17–#18 + Gobernanza de Comandos:** implementadas en `AdvisorCommandService`, `DatabaseService` (`Advisors`, `CommandAuditLog`), `QuotationApprovalService` y `WebhookMessageProcessor`, documentadas en [GESTION_COMANDOS_ASESORES.md](file:///c:/Users/lenovo/Desktop/AgenteVentasPower/Docs/GESTION_COMANDOS_ASESORES.md) (tope `20%` asesor / `50%` supervisor, confirmación explícita en vencidas, motivo obligatorio en `/perdida`, `/ver`, `/nota`, `/proformas` en 2 bloques, ventana 24h y cola compartida).
 

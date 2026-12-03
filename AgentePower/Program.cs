@@ -22,6 +22,7 @@ builder.Services.AddSingleton<DatabaseService>();
 builder.Services.AddSingleton<ICatalogStore>(sp => sp.GetRequiredService<DatabaseService>());
 builder.Services.AddSingleton<IConversationStore>(sp => sp.GetRequiredService<DatabaseService>());
 builder.Services.AddSingleton<IQuotationStore>(sp => sp.GetRequiredService<DatabaseService>());
+builder.Services.AddSingleton<IAdvisorStore>(sp => sp.GetRequiredService<DatabaseService>());
 
 builder.Services.AddSingleton<ISecurityService, SecurityService>();
 builder.Services.AddSingleton<IProformaPdfService, ProformaPdfService>();
