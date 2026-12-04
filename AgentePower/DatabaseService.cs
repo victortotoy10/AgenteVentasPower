@@ -45,7 +45,9 @@ public record ConversationState(
     string? HandoffReason,
     DateTime? LastNotifiedAt,
     double DealValue = 0.0,
-    string? LostReason = null
+    string? LostReason = null,
+    DateTime? LastMessageAt = null,
+    DateTime? SettingsUpdatedAt = null
 );
 
 public record PendingLeadInfo(
@@ -1155,7 +1157,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     s.HandoffReason,
                     s.LastNotifiedAt,
                     COALESCE(c.DealValue, 0.0),
-                    c.LostReason
+                    c.LostReason,
+                    c.LastMessageAt,
+                    s.UpdatedAt
                 FROM (SELECT @CustomerNumber AS Num) base
                 LEFT JOIN Contacts c ON c.CustomerNumber = base.Num
                 LEFT JOIN ConversationSettings s ON s.CustomerNumber = base.Num
@@ -1167,15 +1171,18 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             await using var reader = await cmd.ExecuteReaderAsync();
             if (await reader.ReadAsync())
             {
-                DateTime? lastNotified = null;
-                if (!reader.IsDBNull(6))
+                static DateTime? ParseUtc(SqliteDataReader r, int idx)
                 {
-                    var rawDt = reader.GetString(6);
-                    if (DateTime.TryParse(rawDt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed))
-                    {
-                        lastNotified = parsed;
-                    }
+                    if (r.IsDBNull(idx)) return null;
+                    var rawDt = r.GetString(idx);
+                    return DateTime.TryParse(rawDt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed)
+                        ? parsed
+                        : null;
                 }
+
+                var lastNotified = ParseUtc(reader, 6);
+                var lastMessageAt = ParseUtc(reader, 9);
+                var settingsUpdatedAt = ParseUtc(reader, 10);
                 return new ConversationState(
                     CustomerNumber: customerNumber,
                     BotActive: reader.GetInt32(0) != 0,
@@ -1186,7 +1193,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     HandoffReason: reader.IsDBNull(5) ? null : reader.GetString(5),
                     LastNotifiedAt: lastNotified,
                     DealValue: reader.GetDouble(7),
-                    LostReason: reader.IsDBNull(8) ? null : reader.GetString(8)
+                    LostReason: reader.IsDBNull(8) ? null : reader.GetString(8),
+                    LastMessageAt: lastMessageAt,
+                    SettingsUpdatedAt: settingsUpdatedAt
                 );
             }
         }

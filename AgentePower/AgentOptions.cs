@@ -25,6 +25,12 @@ public sealed class AgentOptions
         ? parsedInactivityMin
         : 10;
 
+    public int HumanModeAutoResumeHours { get; } = int.TryParse(
+        Environment.GetEnvironmentVariable("HUMAN_MODE_AUTO_RESUME_HOURS"),
+        out var parsedAutoResumeHours)
+        ? Math.Clamp(parsedAutoResumeHours, 0, 168)
+        : 4;
+
     public int ProformaValidityDays { get; } = int.TryParse(
         Environment.GetEnvironmentVariable("PROFORMA_VALIDITY_DAYS"),
         out var parsedValidityDays) && parsedValidityDays > 0

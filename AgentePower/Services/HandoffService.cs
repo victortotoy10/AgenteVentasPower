@@ -47,8 +47,8 @@ public sealed class HandoffService(
                  !string.IsNullOrWhiteSpace(customerMessage) &&
                  options.FollowupDataRegex.IsMatch(customerMessage))
         {
-            isImmediatePause = true;
-            pauseReason = "Cliente respondió con datos de proforma (cantidad/empresa/ciudad)";
+            isSoftQuote = true;
+            pauseReason = "Cliente aportó datos de proforma (IA continúa generando borrador)";
         }
         else if (!string.IsNullOrWhiteSpace(customerMessage) && options.QuoteIntentRegex.IsMatch(customerMessage))
         {

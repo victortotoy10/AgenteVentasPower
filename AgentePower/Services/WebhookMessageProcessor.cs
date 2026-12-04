@@ -39,6 +39,35 @@ public sealed class WebhookMessageProcessor(
 
         var state = await conversationStore.GetConversationStateAsync(numeroCliente);
 
+        // Auto-reactivar IA tras inactividad prolongada en modo humano (evita chats bloqueados días después)
+        if (!state.BotActive &&
+            !esAsesora &&
+            options.HumanModeAutoResumeHours > 0 &&
+            !securityService.IsCustomerBlocked(numeroCliente))
+        {
+            DateTime? lastActivityUtc = (state.LastMessageAt, state.SettingsUpdatedAt) switch
+            {
+                (DateTime m, DateTime s) => m > s ? m : s,
+                (DateTime m, null) => m,
+                (null, DateTime s) => s,
+                _ => null
+            };
+            if (lastActivityUtc.HasValue)
+            {
+                var idleHours = (DateTime.UtcNow - lastActivityUtc.Value).TotalHours;
+                if (idleHours >= options.HumanModeAutoResumeHours)
+                {
+                    await conversationStore.SetConversationStateAsync(
+                        numeroCliente,
+                        botActive: true,
+                        priority: "normal",
+                        handoffReason: $"IA reactivada automáticamente tras {idleHours:0.1}h sin actividad humana");
+                    state = state with { BotActive = true, Priority = "normal" };
+                    Console.WriteLine($"[AUTO-RESUME IA] Bot reactivado para {numeroCliente} tras {idleHours:0.1}h sin actividad humana.");
+                }
+            }
+        }
+
         // 2. Preparar contenido según tipo de mensaje (text, image, document, audio)
         string userPreview;
         string textoConsulta = string.Empty;
