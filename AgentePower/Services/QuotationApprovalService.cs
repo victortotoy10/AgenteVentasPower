@@ -79,8 +79,12 @@ public sealed class QuotationApprovalService(
                 if (string.IsNullOrWhiteSpace(customName) || IsCodePlaceholder(customName)) continue;
 
                 var customCode = IsLikelyModelCode(part0) ? part0.ToUpperInvariant() : "S/C";
+                if (IsLikelyModelCode(customName))
+                {
+                    customName = EnrichBareCodeDescription(customCode != "S/C" ? customCode : customName.ToUpperInvariant());
+                }
                 var customUnit = NormalizeCustomUnit(part2, customName);
-                var customBrand = InferCustomBrand(customName);
+                var customBrand = InferCustomBrand(customName, customCode);
 
                 parsedItems.Add(new ProformaItemInput(
                     Code: customCode,
@@ -670,20 +674,69 @@ public sealed class QuotationApprovalService(
         return "Unid.";
     }
 
-    private static readonly string[] KnownElectricalBrands =
-    [
-        "Schneider", "ABB", "Siemens", "Sylvania", "Chint", "Eaton", "Danfoss",
-        "Philips", "Legrand", "Leviton", "WEG", "Omron", "Bticino", "3M",
-        "Panduit", "General Electric", "Dexson", "Veto", "Eagle", "Cembre"
-    ];
-
-    private static string InferCustomBrand(string itemName)
+    private static readonly string[] KnownElectricalBrands = new[]
     {
+        "Schneider Electric", "Schneider", "Square D", "Merlin Gerin", "Telemecanique",
+        "ABB", "Siemens", "Sylvania", "Chint", "Eaton", "Danfoss",
+        "Philips", "Legrand", "Leviton", "WEG", "Omron", "Bticino", "3M",
+        "Panduit", "General Electric", "Dexson", "Veto", "Eagle", "Cembre",
+        "Klemsan", "Cabur", "Weidmuller", "Weidmüller", "Phoenix Contact",
+        "Allen-Bradley", "Fluke", "APC", "Hubbell", "Belden", "Brady", "DeWalt",
+        "Camsco", "Hager"
+    };
+
+    private static string InferCustomBrand(string itemName, string customCode = "")
+    {
+        var combined = $"{itemName} {customCode}".Trim();
+        if (combined.Contains("Square D", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("Merlin Gerin", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("Telemecanique", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("EasyPact", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("TeSys", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("Acti9", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("Schneider", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Schneider Electric";
+        }
+
         foreach (var b in KnownElectricalBrands)
         {
-            if (itemName.Contains(b, StringComparison.OrdinalIgnoreCase)) return b;
+            if (combined.Contains(b, StringComparison.OrdinalIgnoreCase))
+            {
+                return string.Equals(b, "Weidmuller", StringComparison.OrdinalIgnoreCase) ? "Weidmüller" : b;
+            }
         }
+
+        var codeUp = (customCode ?? string.Empty).Trim().ToUpperInvariant();
+        if (codeUp.StartsWith("LC1D") || codeUp.StartsWith("LC1E") || codeUp.StartsWith("QO") ||
+            codeUp.StartsWith("QOL") || codeUp.StartsWith("EZC") || codeUp.StartsWith("A9") ||
+            codeUp.StartsWith("NSX") || codeUp.StartsWith("XB2") || codeUp.StartsWith("XB4") ||
+            codeUp.StartsWith("XB5") || codeUp.StartsWith("XA2") || codeUp.StartsWith("LRD"))
+        {
+            return "Schneider Electric";
+        }
+        if (codeUp.StartsWith("CBC.")) return "Cabur";
+
         return "Por definir";
+    }
+
+    private static string EnrichBareCodeDescription(string codeUpper)
+    {
+        if (codeUpper.StartsWith("LC1D") || codeUpper.StartsWith("LC1E"))
+            return $"Contactor Schneider Electric TeSys {codeUpper}";
+        if (codeUpper.StartsWith("QOL"))
+            return $"Centro de carga Schneider Electric Square D {codeUpper}";
+        if (codeUpper.StartsWith("QO"))
+            return $"Breaker enchufable Schneider Electric Square D {codeUpper}";
+        if (codeUpper.StartsWith("EZC"))
+            return $"Breaker caja moldeada Schneider Electric EasyPact {codeUpper}";
+        if (codeUpper.StartsWith("LRD"))
+            return $"Relé térmico Schneider Electric TeSys {codeUpper}";
+        if (codeUpper.StartsWith("XB") || codeUpper.StartsWith("XA2"))
+            return $"Pulsador / Selector industrial Schneider Electric {codeUpper}";
+        if (codeUpper.StartsWith("CBC."))
+            return $"Bornera de paso riel DIN {codeUpper}";
+        return codeUpper;
     }
 
     private static bool IsWithinHours(string? createdAtRaw, int hours)

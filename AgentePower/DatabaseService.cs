@@ -6,7 +6,7 @@ using System.Text.Json;
 
 namespace AgentePower;
 
-public record ChatRecord(string Role, string Message);
+public record ChatRecord(string Role, string Message, string? MediaUrl = null, string? MediaType = null);
 
 public record QuotationRecord(
     int Id,
@@ -1599,8 +1599,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
-                SELECT Role, Message FROM (
-                    SELECT Id, Role, Message, CreatedAt
+                SELECT Role, Message, MediaUrl, MediaType FROM (
+                    SELECT Id, Role, Message, MediaUrl, MediaType, CreatedAt
                     FROM ChatHistory
                     WHERE CustomerNumber = @CustomerNumber
                     ORDER BY CreatedAt DESC, Id DESC
@@ -1617,7 +1617,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             {
                 list.Add(new ChatRecord(
                     Role: reader.GetString(0),
-                    Message: reader.GetString(1)
+                    Message: reader.GetString(1),
+                    MediaUrl: reader.IsDBNull(2) ? null : reader.GetString(2),
+                    MediaType: reader.IsDBNull(3) ? null : reader.GetString(3)
                 ));
             }
         }
