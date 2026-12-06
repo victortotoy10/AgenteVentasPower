@@ -256,6 +256,24 @@ public sealed class QuotationApprovalService(
         var proformasLink = $"{options.CrmBaseUrl}/proformas";
         var chatLink = $"{options.CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}";
 
+        if (!string.IsNullOrWhiteSpace(options.AdvisorTemplateName))
+        {
+            var shortItems = string.Join(", ", parsedItems.Take(3).Select(i => $"{i.Name} x {i.Quantity:0.##}"));
+            var tplSummary = hasUnpricedItems
+                ? $"Proforma borrador {headerTag.ToLowerInvariant()} #{quoteNumber} ({unpricedCount} item(s) sin precio): {shortItems}. Completa precios y aprueba en CRM."
+                : $"Proforma borrador {headerTag.ToLowerInvariant()} #{quoteNumber} (Total ${totals.Total:0.00} USD): {shortItems}. Aprueba en CRM o responde /aprobar {quoteNumber}";
+
+            var okTpl = await whatsAppClient.SendTemplateAsync(
+                options.AdvisorWhatsAppNumber,
+                options.AdvisorTemplateName,
+                options.AdvisorTemplateLang,
+                clientName,
+                state.CustomerNumber,
+                tplSummary,
+                chatLink);
+            if (okTpl) return;
+        }
+
         string advisorPrompt;
         if (hasUnpricedItems)
         {
