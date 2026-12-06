@@ -1,7 +1,9 @@
 using System.Diagnostics;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using AgentePower;
@@ -9,6 +11,16 @@ using AgentePower.Services;
 
 var startedAtUtc = DateTime.UtcNow;
 var builder = WebApplication.CreateBuilder(args);
+
+builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
+
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.ForwardLimit = 1;
+    options.KnownProxies.Add(IPAddress.Loopback);
+    options.KnownProxies.Add(IPAddress.IPv6Loopback);
+});
 
 // =========================================================================
 // Inyección de Dependencias (DIP / ISP)
@@ -43,21 +55,31 @@ builder.Services.AddHostedService<InactivityNudgeWorker>();
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-    options.AddFixedWindowLimiter("webhookPolicy", opt =>
+    options.AddPolicy("webhookPolicy", httpContext =>
     {
-        opt.PermitLimit = 60;
-        opt.Window = TimeSpan.FromMinutes(1);
-        opt.QueueLimit = 5;
-        opt.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+        var partitionKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(partitionKey, _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 60,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 5,
+            QueueProcessingOrder = QueueProcessingOrder.OldestFirst
+        });
     });
 });
 
 var app = builder.Build();
 
+app.UseForwardedHeaders();
+
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
     app.UseSwaggerUI();
+}
+else
+{
+    app.UseHsts();
 }
 
 app.UseHttpsRedirection();
@@ -65,10 +87,11 @@ app.UseRateLimiter();
 
 app.Use(async (context, next) =>
 {
-    context.Response.Headers.Append("X-Content-Type-Options", "nosniff");
-    context.Response.Headers.Append("X-Frame-Options", "DENY");
-    context.Response.Headers.Append("X-XSS-Protection", "1; mode=block");
-    context.Response.Headers.Append("Referrer-Policy", "strict-origin-when-cross-origin");
+    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    context.Response.Headers["X-Frame-Options"] = "DENY";
+    context.Response.Headers["X-XSS-Protection"] = "1; mode=block";
+    context.Response.Headers["Referrer-Policy"] = "strict-origin-when-cross-origin";
+    context.Response.Headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()";
     await next();
 });
 
@@ -76,8 +99,17 @@ app.Use(async (context, next) =>
 // Endpoints HTTP: Salud, WhatsApp Webhook, Analítica, Proformas y Media CRM
 // =========================================================================
 
-app.MapGet("/health", async (ICatalogStore catalog) =>
+app.MapGet("/health", async (HttpRequest req, ICatalogStore catalog, AgentOptions opts) =>
 {
+    if (!opts.IsAuthorizedInternalRequest(req))
+    {
+        return Results.Ok(new
+        {
+            status = "ok",
+            service = "AgentePower"
+        });
+    }
+
     var (totalSkus, pricedSkus) = await catalog.GetCatalogStatsAsync();
     var ramMb = Math.Round(Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024.0), 1);
     return Results.Ok(new
@@ -100,13 +132,13 @@ app.MapGet("/api/whatsapp/webhook", (
     AgentOptions opts,
     ILogger<Program> logger) =>
 {
-    if (mode == "subscribe" && token == opts.VerifyToken)
+    if (mode == "subscribe" && opts.IsValidVerifyToken(token))
     {
         logger.LogInformation("Verificación de webhook de WhatsApp completada con éxito.");
         return Results.Text(challenge);
     }
 
-    logger.LogWarning("Intento de verificación fallido. Token o modo incorrecto. Mode: {Mode}, Token: {Token}", mode, token);
+    logger.LogWarning("Intento de verificación de webhook fallido. Mode: {Mode}", mode);
     return Results.StatusCode(StatusCodes.Status403Forbidden);
 })
 .WithName("VerifyWhatsAppWebhook")
@@ -128,7 +160,11 @@ app.MapPost("/api/whatsapp/webhook", async (
 
         var signatureHeader = request.Headers["X-Hub-Signature-256"].FirstOrDefault();
         var rawBytes = Encoding.UTF8.GetBytes(rawBody);
-        if (!SecurityService.ValidateMetaSignature(rawBytes, signatureHeader, opts.MetaAppSecret))
+        if (!SecurityService.ValidateMetaSignature(
+            rawBytes,
+            signatureHeader,
+            opts.MetaAppSecret,
+            allowUnsignedInDevelopment: app.Environment.IsDevelopment()))
         {
             logger.LogWarning("Firma criptográfica inválida en webhook de WhatsApp. Petición rechazada con 401 Unauthorized.");
             return Results.Unauthorized();
@@ -549,5 +585,23 @@ app.MapPost("/api/conversations/{customerNumber}/close-deal", async (
 })
 .WithName("CloseDealOutcome")
 .WithSummary("Registra cierre de venta (won/lost) sincronizando contacto y última proforma");
+
+if (!app.Environment.IsDevelopment())
+{
+    var startupOpts = app.Services.GetRequiredService<AgentOptions>();
+    var startupLogger = app.Services.GetRequiredService<ILogger<Program>>();
+    if (string.IsNullOrWhiteSpace(startupOpts.InternalApiKey))
+    {
+        startupLogger.LogWarning("[SEGURIDAD FAIL-CLOSED] INTERNAL_API_KEY no configurada en producción. Todos los endpoints internos devolverán 401 hasta configurarla.");
+    }
+    if (string.IsNullOrWhiteSpace(startupOpts.MetaAppSecret))
+    {
+        startupLogger.LogWarning("[SEGURIDAD FAIL-CLOSED] META_APP_SECRET no configurado en producción. POST /api/whatsapp/webhook devolverá 401 hasta configurarlo.");
+    }
+    if (string.IsNullOrWhiteSpace(startupOpts.VerifyToken))
+    {
+        startupLogger.LogWarning("[SEGURIDAD FAIL-CLOSED] VERIFY_TOKEN no configurado en producción. GET /api/whatsapp/webhook devolverá 403 hasta configurarlo.");
+    }
+}
 
 app.Run();

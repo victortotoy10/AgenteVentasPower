@@ -1,6 +1,8 @@
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using Microsoft.Extensions.Hosting;
 
 namespace AgentePower;
 
@@ -9,7 +11,16 @@ namespace AgentePower;
 /// </summary>
 public sealed class AgentOptions
 {
-    public string VerifyToken { get; } = Environment.GetEnvironmentVariable("VERIFY_TOKEN") ?? "PowerElectriMK_Token_2026";
+    public bool IsDevelopment { get; }
+    public string VerifyToken { get; }
+
+    public AgentOptions(IHostEnvironment? env = null)
+    {
+        IsDevelopment = env?.IsDevelopment()
+            ?? string.Equals(Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"), "Development", StringComparison.OrdinalIgnoreCase);
+        VerifyToken = Environment.GetEnvironmentVariable("VERIFY_TOKEN")
+            ?? (IsDevelopment ? "PowerElectriMK_Token_2026" : "");
+    }
     public string MetaAccessToken { get; } = Environment.GetEnvironmentVariable("META_TOKEN") ?? "";
     public string MetaAppSecret { get; } = Environment.GetEnvironmentVariable("META_APP_SECRET") ?? "";
     public string PhoneNumberId { get; } = Environment.GetEnvironmentVariable("PHONE_NUMBER_ID") ?? "1366071403267166";
@@ -112,11 +123,31 @@ public sealed class AgentOptions
 
     public bool IsAuthorizedInternalRequest(HttpRequest req)
     {
-        if (string.IsNullOrWhiteSpace(InternalApiKey)) return true;
-        var providedKey = req.Headers["X-Api-Key"].FirstOrDefault() ?? req.Query["key"].FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(InternalApiKey))
+        {
+            if (!IsDevelopment) return false;
+            var remoteIp = req.HttpContext.Connection.RemoteIpAddress;
+            return remoteIp == null || IPAddress.IsLoopback(remoteIp);
+        }
+
+        var providedKey = req.Headers["X-Api-Key"].FirstOrDefault();
         if (string.IsNullOrEmpty(providedKey)) return false;
+
         var expectedBytes = Encoding.UTF8.GetBytes(InternalApiKey);
         var providedBytes = Encoding.UTF8.GetBytes(providedKey);
+        return expectedBytes.Length == providedBytes.Length &&
+               CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes);
+    }
+
+    public bool IsValidVerifyToken(string? providedToken)
+    {
+        if (string.IsNullOrWhiteSpace(VerifyToken) || string.IsNullOrWhiteSpace(providedToken))
+        {
+            return false;
+        }
+
+        var expectedBytes = Encoding.UTF8.GetBytes(VerifyToken);
+        var providedBytes = Encoding.UTF8.GetBytes(providedToken);
         return expectedBytes.Length == providedBytes.Length &&
                CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes);
     }

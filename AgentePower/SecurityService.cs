@@ -88,12 +88,18 @@ public class SecurityService : ISecurityService
     /// Valida la firma criptográfica HMAC-SHA256 enviada por Meta en el encabezado X-Hub-Signature-256.
     /// Impide ataques de suplantación y garantiza que la petición proviene genuinamente de los servidores de WhatsApp.
     /// </summary>
-    public static bool ValidateMetaSignature(byte[] payloadBytes, string? signatureHeader, string? appSecret)
+    public static bool ValidateMetaSignature(byte[] payloadBytes, string? signatureHeader, string? appSecret, bool allowUnsignedInDevelopment = false)
     {
-        // En entorno de desarrollo o si no se ha configurado META_APP_SECRET, se permite la petición con advertencia
         if (string.IsNullOrWhiteSpace(appSecret))
         {
-            return true;
+            if (allowUnsignedInDevelopment)
+            {
+                Console.WriteLine("[AVISO DESARROLLO WEBHOOK] META_APP_SECRET no configurado; omitiendo firma solo en Development.");
+                return true;
+            }
+
+            Console.WriteLine("[ALERTA SEGURIDAD WEBHOOK] META_APP_SECRET no configurado en producción. Petición rechazada (fail-closed).");
+            return false;
         }
 
         if (string.IsNullOrWhiteSpace(signatureHeader) || !signatureHeader.StartsWith("sha256=", StringComparison.OrdinalIgnoreCase))
