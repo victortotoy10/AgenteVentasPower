@@ -106,6 +106,11 @@ public sealed class QuotationApprovalService(
             {
                 parsedItems = DeserializeItemsFromJson(recentOpenDraft.ItemsJson);
             }
+            else if (parsedItems.Count > 0 && recentOpenDraft != null)
+            {
+                var previousItems = DeserializeItemsFromJson(recentOpenDraft.ItemsJson);
+                parsedItems = MergeDraftItems(previousItems, parsedItems);
+            }
 
             if (parsedItems.Count == 0) return null;
 
@@ -130,6 +135,7 @@ public sealed class QuotationApprovalService(
             var deliveryNote = hasUnpricedItems
                 ? "BORRADOR SISTEMA - COMPLETAR PRECIOS, VALIDAR STOCK Y DESCUENTO EN CRM"
                 : "BORRADOR PENDIENTE DE APROBACIÓN - VALIDAR STOCK Y DESCUENTO";
+            var itemsLogSummary = string.Join(", ", parsedItems.Select(i => $"{i.Code}x{i.Quantity:0.##}"));
 
             if (recentOpenDraft != null)
             {
@@ -180,7 +186,7 @@ public sealed class QuotationApprovalService(
                         markNotified: true);
 
                     await NotifyAdvisorDraftAsync(state, recentOpenDraft.QuoteNumber, effectiveName, effectiveRuc, effectiveCity, parsedItems, updatedTotals, pdfBytes, fileName, hasUnpricedItems, unpricedCount, isUpdate: true);
-                    Console.WriteLine($"[PROFORMA BORRADOR ACTUALIZADA] #{recentOpenDraft.QuoteNumber} para {state.CustomerNumber} ({effectiveName}).");
+                    Console.WriteLine($"[PROFORMA BORRADOR ACTUALIZADA] #{recentOpenDraft.QuoteNumber} para {state.CustomerNumber} ({effectiveName}) (items={parsedItems.Count}: {itemsLogSummary}).");
                     return recentOpenDraft.QuoteNumber;
                 }
             }
@@ -214,7 +220,7 @@ public sealed class QuotationApprovalService(
 
             await NotifyAdvisorDraftAsync(state, result.QuoteNumber, effectiveName, effectiveRuc, effectiveCity, parsedItems, result.Totals, result.PdfBytes, result.FileName, hasUnpricedItems, unpricedCount, isUpdate: false);
 
-            Console.WriteLine($"[PROFORMA BORRADOR] #{result.QuoteNumber} creada para {state.CustomerNumber} ({effectiveName}) (items={parsedItems.Count}, unpriced={unpricedCount}).");
+            Console.WriteLine($"[PROFORMA BORRADOR] #{result.QuoteNumber} creada para {state.CustomerNumber} ({effectiveName}) (items={parsedItems.Count}, unpriced={unpricedCount}: {itemsLogSummary}).");
             return result.QuoteNumber;
         }
         catch (Exception ex)
@@ -765,6 +771,34 @@ public sealed class QuotationApprovalService(
             return (DateTime.UtcNow - parsed).TotalHours <= hours;
         }
         return true;
+    }
+
+    internal static List<ProformaItemInput> MergeDraftItems(List<ProformaItemInput> existingItems, List<ProformaItemInput> incomingItems)
+    {
+        static string NormalizeName(string? name) =>
+            string.Join(" ", (name ?? string.Empty).Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToUpperInvariant();
+
+        var merged = new List<ProformaItemInput>(existingItems);
+        foreach (var incoming in incomingItems)
+        {
+            var hasCode = !string.IsNullOrWhiteSpace(incoming.Code) && !incoming.Code.Equals("S/C", StringComparison.OrdinalIgnoreCase);
+            var normIncomingName = NormalizeName(incoming.Name);
+
+            var idx = merged.FindIndex(existing =>
+                (hasCode && !string.IsNullOrWhiteSpace(existing.Code) && !existing.Code.Equals("S/C", StringComparison.OrdinalIgnoreCase) &&
+                 string.Equals(existing.Code.Trim(), incoming.Code.Trim(), StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(normIncomingName) && NormalizeName(existing.Name) == normIncomingName));
+
+            if (idx >= 0)
+            {
+                merged[idx] = incoming;
+            }
+            else
+            {
+                merged.Add(incoming);
+            }
+        }
+        return merged;
     }
 
     private static List<ProformaItemInput> DeserializeItemsFromJson(string? itemsJson)

@@ -80,7 +80,7 @@ public sealed class GeminiAiAgentService(
             var esImagenVisual = contextImages.Count > 0;
 
             var (productos, visualDetections) = await RetrieveRelevantProductsAsync(
-                customerNumber, mensajeSanitizado, contextImages, mediaBytes, mediaMimeType, esAudio, hasDoc, historial);
+                customerNumber, mensajeSanitizado, contextImages, mediaBytes, mediaMimeType, esAudio, hasDoc, historial, recentQuotes);
 
             if (productos.Count > 0)
             {
@@ -264,7 +264,8 @@ public sealed class GeminiAiAgentService(
         string? mediaMimeType,
         bool esAudio,
         bool hasDoc,
-        List<ChatRecord> historial)
+        List<ChatRecord> historial,
+        List<QuotationRecord>? recentQuotes = null)
     {
         var productos = new List<ProductRecord>();
         var visualDetections = new List<string>();
@@ -399,7 +400,7 @@ public sealed class GeminiAiAgentService(
         {
             var recentUserMsgs = historial
                 .Where(h => h.Role == "user" && !h.Message.StartsWith("[Fotografía", StringComparison.OrdinalIgnoreCase) && !h.Message.StartsWith("[Nota de voz", StringComparison.OrdinalIgnoreCase))
-                .TakeLast(3)
+                .TakeLast(6)
                 .Select(h => h.Message.Trim())
                 .Where(s => !string.IsNullOrWhiteSpace(s) && !options.TrivialSkipRagRegex.IsMatch(s))
                 .ToList();
@@ -437,11 +438,12 @@ public sealed class GeminiAiAgentService(
 
             queryParts.AddRange(recentUserMsgs);
             var historyQuery = string.Join(" ", queryParts).Trim();
+            var seenCodes = new HashSet<string>(productos.Select(p => p.Code), StringComparer.OrdinalIgnoreCase);
+            int added = 0;
+
             if (!string.IsNullOrWhiteSpace(historyQuery))
             {
                 var histProducts = await catalogStore.SearchProductsAsync(historyQuery, limit: 5, customerNumber: null);
-                var seenCodes = new HashSet<string>(productos.Select(p => p.Code), StringComparer.OrdinalIgnoreCase);
-                int added = 0;
                 foreach (var hp in histProducts)
                 {
                     if (seenCodes.Add(hp.Code))
@@ -450,17 +452,56 @@ public sealed class GeminiAiAgentService(
                         added++;
                     }
                 }
-                if (productos.Count > 6)
+            }
+
+            // Preservar códigos de proformas recientes (< 3h) para permitir continuidad/combinación de ítems
+            if (recentQuotes != null && recentQuotes.Count > 0)
+            {
+                var recentOrderedQuotes = recentQuotes
+                    .Where(q => DateTime.TryParse(q.CreatedAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var qc) &&
+                                (DateTime.UtcNow - qc).TotalHours <= 3)
+                    .OrderByDescending(q => string.Equals(q.Status, "pending_approval", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                    .ThenByDescending(q => q.Id)
+                    .Take(2);
+
+                foreach (var rq in recentOrderedQuotes)
                 {
-                    productos = productos
-                        .OrderByDescending(p => p.Price > 0.0 ? 1 : 0)
-                        .Take(6)
-                        .ToList();
+                    if (string.IsNullOrWhiteSpace(rq.ItemsJson)) continue;
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(rq.ItemsJson);
+                        if (doc.RootElement.ValueKind != JsonValueKind.Array) continue;
+                        foreach (var el in doc.RootElement.EnumerateArray().Take(5))
+                        {
+                            var qCode = el.TryGetProperty("code", out var c1) ? c1.GetString()
+                                : (el.TryGetProperty("Code", out var c2) ? c2.GetString() : null);
+                            if (string.IsNullOrWhiteSpace(qCode) || qCode.Equals("S/C", StringComparison.OrdinalIgnoreCase)) continue;
+                            if (seenCodes.Contains(qCode)) continue;
+                            var prodExact = await catalogStore.GetProductByCodeAsync(qCode);
+                            if (prodExact != null && seenCodes.Add(prodExact.Code))
+                            {
+                                productos.Add(prodExact);
+                                added++;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Ignorar JSON malformado puntual en cotización histórica
+                    }
                 }
-                if (added > 0)
-                {
-                    Console.WriteLine($"[RAG CONTEXTUAL] '{customerNumber}' -> +{added} productos recuperados del historial");
-                }
+            }
+
+            if (productos.Count > 8)
+            {
+                productos = productos
+                    .OrderByDescending(p => p.Price > 0.0 ? 1 : 0)
+                    .Take(8)
+                    .ToList();
+            }
+            if (added > 0)
+            {
+                Console.WriteLine($"[RAG CONTEXTUAL] '{customerNumber}' -> +{added} productos recuperados del historial");
             }
         }
 
@@ -558,9 +599,12 @@ public sealed class GeminiAiAgentService(
                         : " | ESTADO: DESCONTINUADO")
                     : "";
                 var unitInfo = !isDiscontinued ? $" | Unidad: {commercialUnit}" : "";
+                var priceStatusInfo = p.Price > 0.0
+                    ? " | Precio catálogo: Disponible"
+                    : " | Precio catálogo: Por cotizar en CRM";
                 var specsShort = TruncateField(p.TechnicalSpecs, 160);
                 var appShort = TruncateField(p.Application, 90);
-                sb.AppendLine($"- [{p.Brand} | {p.BusinessLine}] {p.Name} (Cód: {p.Code} | Serie: {p.Series}) | Familia: {p.Family}{vigenciaInfo}{unitInfo} | Specs: {specsShort} | Aplicación: {appShort}");
+                sb.AppendLine($"- [{p.Brand} | {p.BusinessLine}] {p.Name} (Cód: {p.Code} | Serie: {p.Series}) | Familia: {p.Family}{vigenciaInfo}{unitInfo}{priceStatusInfo} | Specs: {specsShort} | Aplicación: {appShort}");
             }
         }
         else
@@ -703,16 +747,19 @@ public sealed class GeminiAiAgentService(
                - EXCEPCIÓN TÉCNICA NECESARIA: en **contactores** sin voltaje de bobina (y no visible en foto), consulta brevemente el voltaje de mando (`24V`, `110V`, `220V`); en **arranques estrella-triángulo**, confirma los componentes del conjunto (3 contactores + relé térmico + temporizador) y consulta el voltaje de mando.
                - Si un producto aparece marcado `DESCONTINUADO`, infórmalo amablemente y ofrece su `SUSTITUTO OFICIAL`.
             7. PROFORMA BORRADOR ÁGIL CON MÁXIMA PRECISIÓN TÉCNICA (CATÁLOGO Y FUERA DE CATÁLOGO):
-               - **REQUISITOS MÍNIMOS:** Emite o actualiza el marcador `[[PROFORMA_BORRADOR: ...]]` tan pronto el cliente identifique **al menos 1 producto** (por texto o por fotografía, exista o no en `<catalogo_disponible>`) **Y** manifieste intención de cotizar, confirmar disponibilidad, o indique cantidad o datos fiscales. Si faltan nombre/empresa, cédula/RUC o ciudad, usa `POR DEFINIR` en el marcador y pídelos con amabilidad en la respuesta.
+               - **DESAMBIGUACIÓN OBLIGATORIA DE MARCA/OPCIÓN ANTES DE PROFORMAR:** Si el cliente describe un producto por características generales (ej. *"breakers termomagnéticos 2P de 32A"*) **sin indicar marca** y existen múltiples marcas o líneas aplicables en `<catalogo_disponible>`, **NO emitas `[[PROFORMA_BORRADOR:...]]` para ese ítem todavía** ni lo agregues a la proforma. En su lugar, indica brevemente las marcas que podemos sugerir y pregúntale con naturalidad: **(a) qué marca prefiere o si desea dejarlo a nuestra elección/recomendación**, y **(b) cuántas unidades requiere**.
+               - **PROHIBIDO METER MÚLTIPLES ALTERNATIVAS DEL MISMO PRODUCTO EN UNA PROFORMA:** JAMÁS agregues 2 o 3 marcas/series alternativas como ítems separados para un mismo requerimiento (ej. nunca incluir Acti9 + Easy9 + Siemens para un solo pedido de breakers 2P 32A), salvo que el cliente pida expresamente cotizar varias marcas por separado.
+               - **CUANDO EL CLIENTE DELEGA LA ELECCIÓN** (*"recomienden"*, *"a su elección"*, *"el que sugieran"*, *"cualquiera de buena calidad"*): elige **UNA sola opción recomendada** (priorizando ítems con `Precio catálogo: Disponible` y acorde a la aplicación) e inclúyela recién cuando ya exista cantidad confirmada; si aún falta la cantidad, propón esa opción recomendada y solicita la cantidad antes de emitir el borrador.
+               - **REQUISITOS MÍNIMOS:** Emite o actualiza el marcador `[[PROFORMA_BORRADOR: ...]]` tan pronto el cliente identifique **al menos 1 producto** con marca o elección definida (por texto o por fotografía, exista o no en `<catalogo_disponible>`) **Y** manifieste intención de cotizar, confirmar disponibilidad, o indique cantidad o datos fiscales. Si faltan nombre/empresa, cédula/RUC o ciudad, usa `POR DEFINIR` en el marcador y pídelos con amabilidad en la respuesta.
                - **REGLA DE ORO PARA `ITEMS=` (DENTRO VS FUERA DE CATÁLOGO):**
-                 * En la proforma SÍ va el **mayor nivel de detalle técnico posible** por cada producto distinto identificado (NO en el chat):
+                 * En la proforma SÍ va el **mayor nivel de detalle técnico posible** por cada producto distinto confirmado (NO en el chat):
                  * Si coincide con un `(Cód: ...)` de `<catalogo_disponible>`: usa el código exacto `CODIGO=CANTIDAD` (ej. `QO232VSC6=5;QO350VSC6=5;EZC100N3050=1`).
                  * Si **NO** existe en `<catalogo_disponible>` o solo se identifica parcialmente en la foto: registra cada ítem por separado como `CODIGO_O_SC~Descripción técnica específica con tipo, marca, modelo/serie y parámetros~Unidad=CANTIDAD` (ej. `LC1D09BL~Contactor Schneider Electric TeSys D 3P 9A bobina 24VDC~Unid.=5`, `QOL420F~Centro de carga Schneider Electric Square D QOL 420F 20 circuitos 125A 3F-4H~Unid.=5`, `CBC.10~Bornera de paso riel DIN 10mm2 800V 65A gris~Unid.=5`).
                  * **PROHIBIDO USAR DESCRIPCIONES GENÉRICAS NI CÓDIGOS SUELTOS COMO NOMBRE:** JAMÁS pongas `"Materiales según registro fotográfico"`, `"Equipos varios"`, `"Productos no identificados"` ni pongas únicamente `"LC1D09BL"` sin descripción cuando hayas reconocido al menos tipo de equipo, marca o características. Si hay 4 fotos de equipos distintos, deben aparecer los ítems identificados por separado (sin colapsarlos en 1 línea genérica).
                  * Solo usa una descripción genérica si la imagen es completamente ilegible y no permite distinguir ningún tipo de material.
                  * Añade EXCLUSIVAMENTE en la última línea (sin mencionarlo en el texto visible):
                    `[[PROFORMA_BORRADOR: ITEMS=ITEM1;ITEM2 | CLIENTE=Nombre o POR DEFINIR | RUC=CedulaORuc o POR DEFINIR | CIUDAD=Ciudad o POR DEFINIR]]`
-               - **ACTUALIZACIÓN SIN DUPLICADOS:** Si `<contexto_crm>` ya muestra un `BORRADOR abierto en CRM (actualizable)` y el cliente aporta nuevos ítems/fotos, cantidades o datos fiscales (cédula, RUC, nombre, ciudad), vuelve a emitir el marcador completo combinando TODOS los ítems vigentes y datos actualizados para enriquecer ese mismo borrador.
+               - **PRESERVACIÓN DE TODOS LOS PRODUCTOS DE LA CONVERSACIÓN Y ACTUALIZACIÓN SIN DUPLICADOS:** Al emitir o actualizar `[[PROFORMA_BORRADOR:...]]`, revisa `<historial_reciente>` y `<contexto_crm>` e incluye **TODOS** los productos solicitados en la negociación actual que sigan vigentes (por ejemplo, 10 paneles solares previos + nuevos breakers confirmados), salvo que el cliente haya pedido descartar alguno expresamente. Si `<contexto_crm>` muestra un `BORRADOR abierto en CRM (actualizable)`, vuelve a emitir el marcador completo combinando los ítems previos y los nuevos.
             8. FORMATO WHATSAPP NATURAL Y CONCISO (MÁXIMO 2-3 PÁRRAFOS CORTOS):
                - Habla en **primera persona plural corporativa** y trato de **usted**. PROHIBIDO mencionar *"Ing. Kely"* salvo que el cliente pida expresamente hablar con un asesor humano.
                - Párrafo 1: validación cálida y consultiva de lo observado/solicitado (en lenguaje comercial general, sin jerga innecesaria ni precios).
