@@ -524,3 +524,7 @@ Word/
 *.docx
 .~lock.*
 .~lock.*.docx#
+
+# Local ignored reports and scratch specs
+.ignore/
+.agents/skills.json
