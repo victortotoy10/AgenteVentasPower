@@ -70,7 +70,7 @@ public interface IQuotationStore
         double totalAmount,
         string paymentTerms,
         string deliveryNote,
-        string advisorName,
+        string? advisorName,
         string clientRuc,
         string clientCity,
         string clientAddress,
@@ -79,7 +79,9 @@ public interface IQuotationStore
         int? parentQuoteId = null,
         int version = 1,
         string origin = "asesor",
-        double ivaRate = 15.0);
+        double ivaRate = 15.0,
+        string actorType = "advisor",
+        string? actorName = null);
 
     Task<QuotationRecord?> GetQuotationByNumberAsync(string quoteNumber);
     Task<QuotationRecord?> GetLatestQuotationForCustomerAsync(string customerNumber);
@@ -98,7 +100,19 @@ public interface IQuotationStore
         string? deliveryNote = null,
         int? validityDays = null,
         string? lostReason = null,
-        double? ivaRate = null);
+        double? ivaRate = null,
+        string actorType = "advisor",
+        string? actorName = null,
+        string? reasonCode = null,
+        string? reasonNote = null);
+    Task<QuotationCancelStoreResult> CancelQuotationAsync(
+        string quoteNumber,
+        string reasonCode,
+        string? reasonNote,
+        string actorType,
+        string actorName);
+    Task<List<QuotationStatusHistoryRecord>> GetQuotationStatusHistoryByNumberAsync(string quoteNumber);
+    Task<Dictionary<int, QuotationStatusHistoryRecord>> GetLatestStatusHistoryMapAsync(IEnumerable<int> quotationIds);
     Task<bool> UpdatePendingDraftAsync(
         int quotationId,
         string customerName,

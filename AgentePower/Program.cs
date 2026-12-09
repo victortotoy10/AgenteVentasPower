@@ -270,7 +270,7 @@ app.MapPost("/api/proforma/render", (
 
     var safeQuoteNo = new string((body.QuoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
     var renderNo = string.IsNullOrWhiteSpace(safeQuoteNo) ? "BORRADOR" : safeQuoteNo;
-    var proformaReq = body.ToProformaRequest("draft");
+    var proformaReq = body.ToProformaRequest("pendiente");
     var totals = proformaPdf.CalculateTotals(proformaReq.Items, proformaReq.DiscountPercent, proformaReq.DiscountFixed, proformaReq.IncludeIva, proformaReq.IvaRate);
     var (pdfBytes, _, fileName) = proformaPdf.GeneratePdf(proformaReq, renderNo, totals);
 
@@ -289,10 +289,17 @@ app.MapPost("/api/proforma/pdf", async (
     if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
     if (body.Items == null || body.Items.Count == 0) return Results.BadRequest(new { error = "Se requiere al menos un ítem." });
 
-    var result = await quotationService.CreateAndRenderAsync(body.ToProformaRequest("draft"));
-    req.HttpContext.Response.Headers["X-Quote-Number"] = result.QuoteNumber;
-    req.HttpContext.Response.Headers["X-Quotation-Id"] = result.QuotationId.ToString();
-    return Results.File(result.PdfBytes, "application/pdf", result.FileName);
+    try
+    {
+        var result = await quotationService.CreateAndRenderAsync(body.ToProformaRequest("pendiente"));
+        req.HttpContext.Response.Headers["X-Quote-Number"] = result.QuoteNumber;
+        req.HttpContext.Response.Headers["X-Quotation-Id"] = result.QuotationId.ToString();
+        return Results.File(result.PdfBytes, "application/pdf", result.FileName);
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.Conflict(new { success = false, error = ex.Message });
+    }
 })
 .WithName("GenerateProformaPdf")
 .WithSummary("Genera el PDF oficial de Proforma Power ElectriMK con cálculo determinista");
@@ -326,7 +333,7 @@ app.MapPost("/api/proforma/enviar", async (
     if (string.IsNullOrWhiteSpace(body.CustomerNumber)) return Results.BadRequest(new { error = "CustomerNumber requerido." });
     if (body.Items == null || body.Items.Count == 0) return Results.BadRequest(new { error = "Se requiere al menos un ítem." });
 
-    var proformaReq = body.ToProformaRequest("sent");
+    var proformaReq = body.ToProformaRequest("aprobado");
     var unpricedCount = proformaReq.Items.Count(i => i.UnitPrice <= 0.0);
     if (unpricedCount > 0)
     {
@@ -337,7 +344,15 @@ app.MapPost("/api/proforma/enviar", async (
         });
     }
 
-    var result = await quotationService.CreateAndRenderAsync(proformaReq);
+    ProformaResult result;
+    try
+    {
+        result = await quotationService.CreateAndRenderAsync(proformaReq);
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.Conflict(new { success = false, error = ex.Message });
+    }
 
     var effectiveIvaRate = proformaReq.IncludeIva ? proformaReq.IvaRate : 0m;
     var ivaText = effectiveIvaRate > 0m ? $"incl. IVA {ProformaPdfService.FormatIvaRate(effectiveIvaRate)}%" : "sin IVA";
@@ -400,10 +415,21 @@ app.MapPost("/api/proforma/{quoteNumber}/aprobar", async (
     if (string.IsNullOrWhiteSpace(safeNo)) return Results.BadRequest(new { success = false, error = "Número de proforma inválido." });
 
     var existingQuote = await quotationStore.GetQuotationByNumberAsync(safeNo);
-    var res = await quotationService.ApproveAndSendAsync(safeNo, body?.DiscountPercent ?? 0.0, body?.DeliveryNote, ivaRate: body?.IvaRate);
+    var res = await quotationService.ApproveAndSendAsync(
+        safeNo,
+        body?.DiscountPercent ?? 0.0,
+        body?.DeliveryNote,
+        approverName: body?.AdvisorName,
+        ivaRate: body?.IvaRate,
+        actorType: body?.ActorType ?? "advisor");
     if (!res.Success)
     {
-        return Results.BadRequest(new { success = false, error = res.Message });
+        return res.StatusCode switch
+        {
+            404 => Results.NotFound(new { success = false, error = res.Message }),
+            409 => Results.Conflict(new { success = false, error = res.Message }),
+            _ => Results.BadRequest(new { success = false, error = res.Message })
+        };
     }
 
     var sentOk = string.Equals(res.DispatchStatus, "sent_to_whatsapp", StringComparison.OrdinalIgnoreCase);
@@ -425,6 +451,39 @@ app.MapPost("/api/proforma/{quoteNumber}/aprobar", async (
 .WithName("ApproveProformaAndSend")
 .WithSummary("Aprueba una proforma borrador (con descuento opcional) y la envía al cliente por WhatsApp");
 
+app.MapPost("/api/proforma/{quoteNumber}/anular", async (
+    HttpRequest req,
+    string quoteNumber,
+    [FromBody] QuotationCancelApiPayload? body,
+    QuotationApprovalService quotationService,
+    AgentOptions opts) =>
+{
+    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    var safeNo = new string((quoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
+    if (string.IsNullOrWhiteSpace(safeNo)) return Results.BadRequest(new { success = false, error = "Número de proforma inválido." });
+
+    var res = await quotationService.CancelAsync(
+        quoteNumber: safeNo,
+        reasonCode: body?.ReasonCode,
+        reasonNote: body?.ReasonNote,
+        advisorName: body?.AdvisorName,
+        actorType: body?.ActorType ?? "advisor");
+
+    if (!res.Success)
+    {
+        return res.StatusCode switch
+        {
+            404 => Results.NotFound(new { success = false, error = res.Message }),
+            409 => Results.Conflict(new { success = false, error = res.Message }),
+            _ => Results.BadRequest(new { success = false, error = res.Message })
+        };
+    }
+
+    return Results.Ok(new { success = true, message = res.Message });
+})
+.WithName("CancelProforma")
+.WithSummary("Anula una proforma pendiente o aprobada registrando el motivo en QuotationStatusHistory");
+
 app.MapPost("/api/proforma/{quoteNumber}/rechazar", async (
     HttpRequest req,
     string quoteNumber,
@@ -435,13 +494,65 @@ app.MapPost("/api/proforma/{quoteNumber}/rechazar", async (
     var safeNo = new string((quoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
     if (string.IsNullOrWhiteSpace(safeNo)) return Results.BadRequest(new { success = false, error = "Número de proforma inválido." });
 
-    var res = await quotationService.RejectAsync(safeNo);
-    return res.Success
-        ? Results.Ok(new { success = true, message = res.Message })
-        : Results.BadRequest(new { success = false, error = res.Message });
+    QuotationCancelApiPayload? body = null;
+    if (req.HasJsonContentType())
+    {
+        try
+        {
+            body = await req.ReadFromJsonAsync<QuotationCancelApiPayload>();
+        }
+        catch
+        {
+            body = null;
+        }
+    }
+
+    var res = await quotationService.CancelAsync(
+        quoteNumber: safeNo,
+        reasonCode: "advisor_cancelled",
+        reasonNote: body?.ReasonNote,
+        advisorName: body?.AdvisorName,
+        actorType: body?.ActorType ?? "advisor");
+
+    if (!res.Success)
+    {
+        return res.StatusCode switch
+        {
+            404 => Results.NotFound(new { success = false, error = res.Message }),
+            409 => Results.Conflict(new { success = false, error = res.Message }),
+            _ => Results.BadRequest(new { success = false, error = res.Message })
+        };
+    }
+
+    return Results.Ok(new { success = true, message = res.Message });
 })
 .WithName("RejectProformaDraft")
-.WithSummary("Descarta una proforma borrador sin enviarla al cliente");
+.WithSummary("Alias temporal hacia anulación (reasonCode = advisor_cancelled)");
+
+app.MapGet("/api/proforma/{quoteNumber}/historial", async (
+    HttpRequest req,
+    string quoteNumber,
+    IQuotationStore quotationStore,
+    AgentOptions opts) =>
+{
+    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    var safeNo = new string((quoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
+    if (string.IsNullOrWhiteSpace(safeNo)) return Results.BadRequest(new { success = false, error = "Número de proforma inválido." });
+
+    var q = await quotationStore.GetQuotationByNumberAsync(safeNo);
+    if (q == null) return Results.NotFound(new { success = false, error = $"Proforma #{safeNo} no encontrada." });
+
+    var history = await quotationStore.GetQuotationStatusHistoryByNumberAsync(safeNo);
+    return Results.Ok(new
+    {
+        success = true,
+        quoteNumber = safeNo,
+        status = q.Status,
+        data = history
+    });
+})
+.WithName("GetProformaStatusHistory")
+.WithSummary("Consulta el historial inmutable de cambios de estado de una proforma");
 
 app.MapGet("/api/proforma/{quoteNumber}", (HttpRequest req, string quoteNumber, AgentOptions opts) =>
 {

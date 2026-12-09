@@ -45,6 +45,7 @@ public sealed class GeminiAiAgentService(
         await quotationStore.ExpireOverdueQuotationsAsync();
         var state = await conversationStore.GetConversationStateAsync(customerNumber);
         var recentQuotes = await quotationStore.GetRecentQuotationsForCustomerAsync(customerNumber, limit: 4);
+        var latestHistoryMap = await quotationStore.GetLatestStatusHistoryMapAsync(recentQuotes.Select(q => q.Id));
 
         var inputCheck = securityService.ValidateInput(customerNumber, customerText);
         if (!inputCheck.IsSafe)
@@ -89,7 +90,7 @@ public sealed class GeminiAiAgentService(
             }
 
             var canaryToken = securityService.GenerateCanaryToken();
-            var promptCompleto = BuildGroundedUserPrompt(productos, historial, extractedDocumentText, mensajeSanitizado, state, recentQuotes, visualDetections);
+            var promptCompleto = BuildGroundedUserPrompt(productos, historial, extractedDocumentText, mensajeSanitizado, state, recentQuotes, visualDetections, latestHistoryMap);
             var hardenedSystemInstruction = BuildSystemInstruction(esConversacionEnCurso, esImagenVisual, hasDoc, mediaMimeType, canaryToken);
 
             var useThinking = options.ShouldUseThinkingMode(mensajeSanitizado, hasMedia || esImagenVisual, hasDoc);
@@ -461,7 +462,7 @@ public sealed class GeminiAiAgentService(
                 var recentOrderedQuotes = recentQuotes
                     .Where(q => DateTime.TryParse(q.CreatedAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var qc) &&
                                 (DateTime.UtcNow - qc).TotalHours <= 3)
-                    .OrderByDescending(q => string.Equals(q.Status, "pending_approval", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                    .OrderByDescending(q => string.Equals(q.Status, "pendiente", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
                     .ThenByDescending(q => q.Id)
                     .Take(2);
 
@@ -518,7 +519,8 @@ public sealed class GeminiAiAgentService(
         string sanitizedMessage,
         ConversationState? state = null,
         List<QuotationRecord>? recentQuotes = null,
-        List<string>? visualDetections = null)
+        List<string>? visualDetections = null,
+        Dictionary<int, QuotationStatusHistoryRecord>? latestHistoryMap = null)
     {
         static string TruncateField(string? value, int maxLen)
         {
@@ -555,18 +557,29 @@ public sealed class GeminiAiAgentService(
             }
             foreach (var q in quotes)
             {
+                latestHistoryMap ??= [];
+                latestHistoryMap.TryGetValue(q.Id, out var latestHist);
                 var statusLabel = q.Status.ToLowerInvariant() switch
                 {
-                    "sent" => string.IsNullOrWhiteSpace(q.ValidUntil) ? "VIGENTE (enviada)" : $"VIGENTE hasta {q.ValidUntil}",
-                    "pending_approval" => "BORRADOR abierto en CRM (actualizable)",
-                    "expired" => $"VENCIDA (perdió vigencia el {q.ValidUntil}) — NO confirmar precios ni condiciones anteriores sin revalidar",
-                    "superseded" => "REEMPLAZADA por versión más reciente",
+                    "aprobado" => string.IsNullOrWhiteSpace(q.ValidUntil) ? "VIGENTE (aprobada y enviada)" : $"VIGENTE hasta {q.ValidUntil}",
+                    "pendiente" => "PENDIENTE abierta en CRM (actualizable)",
+                    "anulado" => latestHist?.ReasonCode?.ToLowerInvariant() switch
+                    {
+                        "expired" => $"ANULADA por vencimiento el {q.ValidUntil} — NO confirmar precios ni condiciones anteriores sin revalidar",
+                        "superseded" => string.IsNullOrWhiteSpace(latestHist.ReasonNote)
+                            ? "ANULADA (reemplazada por versión más reciente)"
+                            : $"ANULADA (reemplazada por proforma #{latestHist.ReasonNote})",
+                        "client_not_interested" => "ANULADA (cliente indicó que no le interesa)",
+                        "client_new_quote" => "ANULADA (cliente solicitó nueva cotización)",
+                        "pending_abandoned" => "ANULADA (pendiente abandonada)",
+                        "advisor_cancelled" => "ANULADA por asesor comercial",
+                        _ => "ANULADA"
+                    },
                     "won" => "GANADA (cerrada)",
                     "lost" => "PERDIDA",
-                    "rejected" => "DESCARTADA",
                     _ => q.Status
                 };
-                if (string.Equals(q.Status, "pending_approval", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(q.Status, "pendiente", StringComparison.OrdinalIgnoreCase))
                 {
                     var itemsBrief = SummarizePendingItemsForPrompt(q.ItemsJson);
                     var rucDisp = string.IsNullOrWhiteSpace(q.ClientRuc) ? "N/A" : q.ClientRuc;
@@ -931,6 +944,7 @@ public sealed class GeminiAiAgentService(
             await quotationStore.ExpireOverdueQuotationsAsync();
             var state = await conversationStore.GetConversationStateAsync(customerNumber);
             var recentQuotes = await quotationStore.GetRecentQuotationsForCustomerAsync(customerNumber, limit: 4);
+            var latestHistoryMap = await quotationStore.GetLatestStatusHistoryMapAsync(recentQuotes.Select(q => q.Id));
 
             var querySource = string.Join(" ", historial
                 .Where(h => h.Role == "user" &&
@@ -953,7 +967,8 @@ public sealed class GeminiAiAgentService(
                     ? "[SISTEMA INTERNO: Acabas de retomar el control tras intervención de nuestro asesor humano. Debes generar OBLIGATORIAMENTE un mensaje breve de seguimiento comercial citando la proforma vigente (#...) si existe en <contexto_crm>, o el requerimiento pendiente, para confirmar avance, pago o entrega (aunque el último mensaje del historial haya sido nuestro).]"
                     : lastMsg.Message,
                 state,
-                recentQuotes);
+                recentQuotes,
+                latestHistoryMap: latestHistoryMap);
 
             var resumeDecisionRules = forceFollowup
                 ? """
@@ -988,7 +1003,7 @@ public sealed class GeminiAiAgentService(
             string BuildForcedFollowupFallback()
             {
                 var activeSent = recentQuotes.FirstOrDefault(q =>
-                    string.Equals(q.Status, "sent", StringComparison.OrdinalIgnoreCase));
+                    string.Equals(q.Status, "aprobado", StringComparison.OrdinalIgnoreCase));
                 return activeSent != null && !string.IsNullOrWhiteSpace(activeSent.QuoteNumber)
                     ? $"Estimado cliente, le escribimos de *Power ElectriMK* para dar seguimiento a su proforma vigente *#{activeSent.QuoteNumber}*. ¿Nos confirma si desea proceder con el pedido o si requiere algún ajuste?"
                     : "Estimado cliente, le escribimos de *Power ElectriMK* para dar seguimiento a su requerimiento eléctrico. ¿Nos confirma si desea avanzar con la proforma o si necesita alguna referencia adicional?";

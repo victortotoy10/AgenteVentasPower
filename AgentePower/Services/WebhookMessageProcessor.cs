@@ -61,7 +61,7 @@ public sealed class WebhookMessageProcessor(
                         numeroCliente,
                         botActive: true,
                         priority: "normal",
-                        handoffReason: $"IA reactivada automáticamente tras {idleHours:0.1}h sin actividad humana");
+                        handoffReason: null);
                     state = state with { BotActive = true, Priority = "normal" };
                     Console.WriteLine($"[AUTO-RESUME IA] Bot reactivado para {numeroCliente} tras {idleHours:0.1}h sin actividad humana.");
                 }

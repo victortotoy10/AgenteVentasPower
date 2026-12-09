@@ -21,7 +21,7 @@ public record QuotationRecord(
     double TotalAmount,
     string PaymentTerms,
     string DeliveryNote,
-    string AdvisorName,
+    string? AdvisorName,
     string ClientRuc,
     string ClientCity,
     string ClientAddress,
@@ -33,6 +33,26 @@ public record QuotationRecord(
     string Origin = "asesor",
     double IvaRate = 15.0,
     string UpdatedAt = ""
+);
+
+public record QuotationStatusHistoryRecord(
+    int Id,
+    int QuotationId,
+    string? FromStatus,
+    string ToStatus,
+    string ActorType,
+    string ActorName,
+    string? ReasonCode,
+    string? ReasonNote,
+    string CreatedAt
+);
+
+public record QuotationCancelStoreResult(
+    bool Success,
+    int StatusCode,
+    string Message,
+    string? CustomerNumber = null,
+    string? PreviousStatus = null
 );
 
 public record ConversationState(
@@ -101,7 +121,12 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
     public DatabaseService(string? dbPath = null)
     {
-        var path = dbPath ?? Path.Combine(AppContext.BaseDirectory, "agente_ventas.db");
+        var envPath = Environment.GetEnvironmentVariable("DATABASE_PATH");
+        var path = !string.IsNullOrWhiteSpace(dbPath)
+            ? dbPath
+            : (!string.IsNullOrWhiteSpace(envPath)
+                ? envPath
+                : Path.Combine(AppContext.BaseDirectory, "agente_ventas.db"));
         _connectionString = $"Data Source={path};";
         InitDatabase();
     }
@@ -119,6 +144,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             PRAGMA journal_mode = WAL;          -- Concurrencia alta de lectura y escritura
             PRAGMA synchronous = NORMAL;        -- Minimiza esperas de I/O a disco
             PRAGMA busy_timeout = 5000;         -- Espera ante contención compartida con CRM
+            PRAGMA foreign_keys = ON;           -- Integridad referencial en QuotationStatusHistory
             PRAGMA cache_size = -16000;         -- 16 MB de caché en RAM (O2: < 250 MB total)
             PRAGMA temp_store = MEMORY;         -- Almacenamiento temporal en RAM
         """;
@@ -296,6 +322,47 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             catch { }
         }
 
+        // Migración idempotente de datos fiscales en Contacts verificando PRAGMA table_info
+        using (var contactsColCmd = connection.CreateCommand())
+        {
+            contactsColCmd.CommandText = "PRAGMA table_info(Contacts);";
+            using var reader = contactsColCmd.ExecuteReader();
+            var contactCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            while (reader.Read())
+            {
+                contactCols.Add(reader.GetString(1));
+            }
+
+            if (!contactCols.Contains("ClientRuc"))
+            {
+                using var addRucCmd = connection.CreateCommand();
+                addRucCmd.CommandText = "ALTER TABLE Contacts ADD COLUMN ClientRuc TEXT NOT NULL DEFAULT '';";
+                addRucCmd.ExecuteNonQuery();
+            }
+
+            if (!contactCols.Contains("ClientCity"))
+            {
+                using var addCityCmd = connection.CreateCommand();
+                addCityCmd.CommandText = "ALTER TABLE Contacts ADD COLUMN ClientCity TEXT NOT NULL DEFAULT '';";
+                addCityCmd.ExecuteNonQuery();
+            }
+        }
+
+        // Limpieza idempotente de alertas fantasma y placeholder sintético de empresa
+        using (var cleanupCmd = connection.CreateCommand())
+        {
+            cleanupCmd.CommandText = """
+                UPDATE ConversationSettings
+                SET HandoffReason = NULL
+                WHERE BotActive = 1 AND HandoffReason IS NOT NULL;
+
+                UPDATE Contacts
+                SET Company = ''
+                WHERE TRIM(Company) = 'Cliente WhatsApp Directo';
+            """;
+            cleanupCmd.ExecuteNonQuery();
+        }
+
         using var quoteSchemaCmd = connection.CreateCommand();
         quoteSchemaCmd.CommandText = """
             CREATE TABLE IF NOT EXISTS Quotations (
@@ -303,7 +370,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 CustomerNumber TEXT NOT NULL,
                 CustomerName TEXT,
                 TotalAmount REAL NOT NULL,
-                Status TEXT DEFAULT 'draft',
+                Status TEXT DEFAULT 'pendiente',
                 ItemsJson TEXT NOT NULL,
                 QuoteNumber TEXT,
                 Subtotal REAL DEFAULT 0,
@@ -395,7 +462,6 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     UpdatedAt = COALESCE(UpdatedAt, CreatedAt, CURRENT_TIMESTAMP),
                     Origin = CASE
                         WHEN Origin IS NOT NULL AND Origin != '' THEN Origin
-                        WHEN AdvisorName LIKE '%Borrador IA%' OR Status = 'pending_approval' THEN 'sistema'
                         ELSE 'asesor'
                     END,
                     ValidUntil = COALESCE(ValidUntil, datetime(COALESCE(CreatedAt, CURRENT_TIMESTAMP), '+' || CAST(COALESCE(ValidityDays, 7) AS TEXT) || ' days'))
@@ -404,6 +470,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             backfillCmd.ExecuteNonQuery();
         }
         catch { }
+
+        MigrateQuotationsToThreeStates(connection);
 
         using var advisorSchemaCmd = connection.CreateCommand();
         advisorSchemaCmd.CommandText = """
@@ -429,8 +497,64 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 ResultSummary TEXT,
                 CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
             );
+
+            CREATE TABLE IF NOT EXISTS ProductSubstitutes (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ProductCode TEXT NOT NULL COLLATE NOCASE,
+                SubstituteCode TEXT NOT NULL COLLATE NOCASE,
+                RelationType TEXT NOT NULL DEFAULT 'equivalente',
+                TechnicalNote TEXT DEFAULT '',
+                ApprovalStatus TEXT NOT NULL DEFAULT 'approved',
+                CreatedBy TEXT NOT NULL DEFAULT '',
+                CreatedByUsername TEXT NOT NULL DEFAULT '',
+                ReviewedBy TEXT NOT NULL DEFAULT '',
+                ReviewedAt DATETIME,
+                ReviewNote TEXT NOT NULL DEFAULT '',
+                UpdatedBy TEXT NOT NULL DEFAULT '',
+                UpdatedAt DATETIME,
+                CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(ProductCode, SubstituteCode)
+            );
+            CREATE INDEX IF NOT EXISTS idx_product_substitutes_code ON ProductSubstitutes (ProductCode COLLATE NOCASE);
+            CREATE INDEX IF NOT EXISTS idx_product_substitutes_sub ON ProductSubstitutes (SubstituteCode COLLATE NOCASE);
+            CREATE INDEX IF NOT EXISTS idx_product_substitutes_status ON ProductSubstitutes (ApprovalStatus, CreatedAt DESC);
+
+            CREATE TABLE IF NOT EXISTS ProductSubstituteEvents (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                SubstituteId INTEGER NOT NULL,
+                ProductCode TEXT NOT NULL COLLATE NOCASE,
+                SubstituteCode TEXT NOT NULL COLLATE NOCASE,
+                Action TEXT NOT NULL,
+                ActorUsername TEXT NOT NULL DEFAULT '',
+                ActorName TEXT NOT NULL DEFAULT '',
+                ActorRole TEXT NOT NULL DEFAULT '',
+                Note TEXT DEFAULT '',
+                DetailsJson TEXT DEFAULT '',
+                CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_sub_events_subid ON ProductSubstituteEvents (SubstituteId, CreatedAt DESC);
         """;
         advisorSchemaCmd.ExecuteNonQuery();
+
+        foreach (var alterSubSql in new[]
+        {
+            "ALTER TABLE ProductSubstitutes ADD COLUMN ApprovalStatus TEXT NOT NULL DEFAULT 'approved';",
+            "ALTER TABLE ProductSubstitutes ADD COLUMN CreatedByUsername TEXT NOT NULL DEFAULT '';",
+            "ALTER TABLE ProductSubstitutes ADD COLUMN ReviewedBy TEXT NOT NULL DEFAULT '';",
+            "ALTER TABLE ProductSubstitutes ADD COLUMN ReviewedAt DATETIME;",
+            "ALTER TABLE ProductSubstitutes ADD COLUMN ReviewNote TEXT NOT NULL DEFAULT '';",
+            "ALTER TABLE ProductSubstitutes ADD COLUMN UpdatedBy TEXT NOT NULL DEFAULT '';",
+            "ALTER TABLE ProductSubstitutes ADD COLUMN UpdatedAt DATETIME;"
+        })
+        {
+            try
+            {
+                using var alterSubCmd = connection.CreateCommand();
+                alterSubCmd.CommandText = alterSubSql;
+                alterSubCmd.ExecuteNonQuery();
+            }
+            catch { }
+        }
 
         var primaryAdv = AgentOptions.NormalizeEcuadorPhone(
             Environment.GetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER") ?? "593998089908");
@@ -1024,9 +1148,232 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync();
         await using var pragma = connection.CreateCommand();
-        pragma.CommandText = "PRAGMA busy_timeout = 5000;";
+        pragma.CommandText = """
+            PRAGMA busy_timeout = 5000;
+            PRAGMA foreign_keys = ON;
+        """;
         await pragma.ExecuteNonQueryAsync();
         return connection;
+    }
+
+    private static void MigrateQuotationsToThreeStates(SqliteConnection connection)
+    {
+        using var tx = connection.BeginTransaction();
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS QuotationStatusHistory (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                QuotationId INTEGER NOT NULL REFERENCES Quotations(Id) ON DELETE CASCADE,
+                FromStatus TEXT NULL,
+                ToStatus TEXT NOT NULL CHECK (ToStatus IN ('pendiente', 'aprobado', 'anulado')),
+                ActorType TEXT NOT NULL CHECK (ActorType IN ('ia', 'advisor', 'sales_manager', 'system')),
+                ActorName TEXT NOT NULL,
+                ReasonCode TEXT NULL CHECK (
+                    ReasonCode IS NULL OR ReasonCode IN (
+                        'expired',
+                        'superseded',
+                        'client_not_interested',
+                        'client_new_quote',
+                        'pending_abandoned',
+                        'advisor_cancelled'
+                    )
+                ),
+                ReasonNote TEXT NULL,
+                CreatedAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_qsh_quote_date
+                ON QuotationStatusHistory (QuotationId, CreatedAt DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_quotations_status_advisor
+                ON Quotations (Status, AdvisorName);
+
+            CREATE INDEX IF NOT EXISTS idx_quotations_parent
+                ON Quotations (ParentQuoteId);
+
+            CREATE INDEX IF NOT EXISTS idx_quotations_created_status
+                ON Quotations (CreatedAt DESC, Status, AdvisorName);
+
+            INSERT INTO QuotationStatusHistory (
+                QuotationId,
+                FromStatus,
+                ToStatus,
+                ActorType,
+                ActorName,
+                ReasonCode,
+                ReasonNote,
+                CreatedAt
+            )
+            SELECT
+                q.Id,
+                NULL AS FromStatus,
+                CASE LOWER(COALESCE(q.Status, 'draft'))
+                    WHEN 'draft' THEN 'pendiente'
+                    WHEN 'pending_approval' THEN 'pendiente'
+                    WHEN 'pendiente' THEN 'pendiente'
+                    WHEN 'sent' THEN 'aprobado'
+                    WHEN 'approved' THEN 'aprobado'
+                    WHEN 'aprobado' THEN 'aprobado'
+                    WHEN 'rejected' THEN 'anulado'
+                    WHEN 'expired' THEN 'anulado'
+                    WHEN 'superseded' THEN 'anulado'
+                    WHEN 'anulado' THEN 'anulado'
+                END AS ToStatus,
+                CASE
+                    WHEN LOWER(COALESCE(q.Status, '')) = 'expired' THEN 'system'
+                    WHEN LOWER(COALESCE(q.Status, 'draft')) IN ('draft', 'pending_approval', 'pendiente')
+                         AND (
+                             LOWER(COALESCE(q.Origin, '')) = 'sistema'
+                             OR COALESCE(q.AdvisorName, '') LIKE '%Borrador IA%'
+                             OR COALESCE(q.AdvisorName, '') LIKE '%AgentePower%'
+                             OR COALESCE(q.AdvisorName, '') LIKE '%Bot IA%'
+                         )
+                        THEN 'ia'
+                    ELSE 'advisor'
+                END AS ActorType,
+                CASE
+                    WHEN LOWER(COALESCE(q.Status, '')) = 'expired' THEN 'Sistema automático'
+                    WHEN LOWER(COALESCE(q.Status, 'draft')) IN ('draft', 'pending_approval', 'pendiente')
+                         AND (
+                             LOWER(COALESCE(q.Origin, '')) = 'sistema'
+                             OR COALESCE(q.AdvisorName, '') LIKE '%Borrador IA%'
+                             OR COALESCE(q.AdvisorName, '') LIKE '%AgentePower%'
+                             OR COALESCE(q.AdvisorName, '') LIKE '%Bot IA%'
+                         )
+                        THEN 'AgentePower IA'
+                    ELSE COALESCE(
+                        NULLIF(
+                            TRIM(
+                                REPLACE(
+                                    REPLACE(
+                                        REPLACE(COALESCE(q.AdvisorName, ''), '(Borrador IA)', ''),
+                                        'Borrador IA',
+                                        ''
+                                    ),
+                                    '(Bot IA)',
+                                    ''
+                                )
+                            ),
+                            ''
+                        ),
+                        'Asesor comercial'
+                    )
+                END AS ActorName,
+                CASE LOWER(COALESCE(q.Status, ''))
+                    WHEN 'rejected' THEN 'advisor_cancelled'
+                    WHEN 'expired' THEN 'expired'
+                    WHEN 'superseded' THEN 'superseded'
+                    ELSE NULL
+                END AS ReasonCode,
+                'Migración inicial Capa 2 (estado origen: ' || COALESCE(q.Status, 'draft') || ')' AS ReasonNote,
+                COALESCE(q.ClosedAt, q.CreatedAt, CURRENT_TIMESTAMP) AS CreatedAt
+            FROM Quotations q
+            WHERE LOWER(COALESCE(q.Status, 'draft')) IN (
+                    'draft',
+                    'pending_approval',
+                    'sent',
+                    'approved',
+                    'rejected',
+                    'expired',
+                    'superseded',
+                    'pendiente',
+                    'aprobado',
+                    'anulado'
+                )
+              AND NOT EXISTS (
+                    SELECT 1
+                    FROM QuotationStatusHistory h
+                    WHERE h.QuotationId = q.Id
+                );
+
+            UPDATE Quotations
+            SET Status = CASE LOWER(COALESCE(Status, 'draft'))
+                    WHEN 'draft' THEN 'pendiente'
+                    WHEN 'pending_approval' THEN 'pendiente'
+                    WHEN 'sent' THEN 'aprobado'
+                    WHEN 'approved' THEN 'aprobado'
+                    WHEN 'rejected' THEN 'anulado'
+                    WHEN 'expired' THEN 'anulado'
+                    WHEN 'superseded' THEN 'anulado'
+                    ELSE Status
+                END
+            WHERE LOWER(COALESCE(Status, 'draft')) IN (
+                'draft',
+                'pending_approval',
+                'sent',
+                'approved',
+                'rejected',
+                'expired',
+                'superseded'
+            );
+
+            UPDATE Quotations
+            SET AdvisorName = NULL
+            WHERE Status = 'pendiente'
+              AND (
+                  LOWER(COALESCE(Origin, '')) = 'sistema'
+                  OR COALESCE(AdvisorName, '') LIKE '%Borrador IA%'
+                  OR COALESCE(AdvisorName, '') LIKE '%AgentePower%'
+                  OR COALESCE(AdvisorName, '') LIKE '%Bot IA%'
+              )
+              AND (
+                  AdvisorName IS NULL
+                  OR TRIM(AdvisorName) = ''
+                  OR AdvisorName LIKE '%Borrador IA%'
+                  OR AdvisorName LIKE '%AgentePower%'
+                  OR AdvisorName LIKE '%Bot IA%'
+              );
+        """;
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    public static string NormalizeActorType(string? actorType, string fallback = "advisor")
+    {
+        var clean = (actorType ?? string.Empty).Trim().ToLowerInvariant();
+        return clean switch
+        {
+            "ia" => "ia",
+            "advisor" => "advisor",
+            "sales_manager" or "supervisor" => "sales_manager",
+            "system" => "system",
+            _ => fallback
+        };
+    }
+
+    public static bool IsValidCancelReasonCode(string? reasonCode) =>
+        reasonCode is "client_not_interested" or "client_new_quote" or "pending_abandoned" or "advisor_cancelled";
+
+    public static async Task RecordQuotationStatusChangeAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        int quotationId,
+        string? fromStatus,
+        string toStatus,
+        string actorType,
+        string actorName,
+        string? reasonCode = null,
+        string? reasonNote = null)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            INSERT INTO QuotationStatusHistory (
+                QuotationId, FromStatus, ToStatus, ActorType, ActorName, ReasonCode, ReasonNote, CreatedAt
+            )
+            VALUES (
+                @QuotationId, @FromStatus, @ToStatus, @ActorType, @ActorName, @ReasonCode, @ReasonNote, CURRENT_TIMESTAMP
+            );
+        """;
+        cmd.Parameters.AddWithValue("@QuotationId", quotationId);
+        cmd.Parameters.AddWithValue("@FromStatus", string.IsNullOrWhiteSpace(fromStatus) ? DBNull.Value : fromStatus.Trim());
+        cmd.Parameters.AddWithValue("@ToStatus", toStatus.Trim());
+        cmd.Parameters.AddWithValue("@ActorType", NormalizeActorType(actorType));
+        cmd.Parameters.AddWithValue("@ActorName", string.IsNullOrWhiteSpace(actorName) ? "Sistema automático" : actorName.Trim());
+        cmd.Parameters.AddWithValue("@ReasonCode", string.IsNullOrWhiteSpace(reasonCode) ? DBNull.Value : reasonCode.Trim());
+        cmd.Parameters.AddWithValue("@ReasonNote", string.IsNullOrWhiteSpace(reasonNote) ? DBNull.Value : reasonNote.Trim());
+        await cmd.ExecuteNonQueryAsync();
     }
 
     /// <summary>
@@ -1077,7 +1424,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
                 INSERT INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, DealValue, UnreadCount, LastMessage, LastMessageAt)
-                VALUES (@CustomerNumber, @Name, 'Cliente WhatsApp Directo', 'whatsapp', 'lead', 'Ing. Kely Pacalla', 0.0, @InitialUnread, @LastMessage, CURRENT_TIMESTAMP)
+                VALUES (@CustomerNumber, @Name, '', 'whatsapp', 'lead', 'Ing. Kely Pacalla', 0.0, @InitialUnread, @LastMessage, CURRENT_TIMESTAMP)
                 ON CONFLICT(CustomerNumber) DO UPDATE SET
                     Name = CASE
                         WHEN @HasProfileName = 1 AND (Contacts.Name LIKE 'Cliente %' OR Contacts.Name = '' OR Contacts.Name IS NULL)
@@ -1225,7 +1572,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
                 INSERT OR IGNORE INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, DealValue, UnreadCount, LastMessageAt)
-                VALUES (@CustomerNumber, @DefaultName, 'Cliente WhatsApp Directo', 'whatsapp', COALESCE(@Stage, 'lead'), 'Ing. Kely Pacalla', 0.0, 0, CURRENT_TIMESTAMP);
+                VALUES (@CustomerNumber, @DefaultName, '', 'whatsapp', COALESCE(@Stage, 'lead'), 'Ing. Kely Pacalla', 0.0, 0, CURRENT_TIMESTAMP);
 
                 INSERT OR IGNORE INTO ConversationSettings (CustomerNumber, BotActive, Priority, InactivityNudgeSent)
                 VALUES (@CustomerNumber, 1, 'normal', 0);
@@ -1239,7 +1586,10 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 SET BotActive = COALESCE(@BotActive, BotActive),
                     Priority = COALESCE(@Priority, Priority),
                     InternalNotes = COALESCE(@InternalNotes, InternalNotes),
-                    HandoffReason = COALESCE(@HandoffReason, HandoffReason),
+                    HandoffReason = CASE
+                        WHEN @BotActive = 1 THEN NULL
+                        ELSE COALESCE(@HandoffReason, HandoffReason)
+                    END,
                     LastNotifiedAt = CASE WHEN @MarkNotified = 1 THEN CURRENT_TIMESTAMP ELSE LastNotifiedAt END,
                     UpdatedAt = CURRENT_TIMESTAMP
                 WHERE CustomerNumber = @CustomerNumber;
@@ -1384,7 +1734,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         double totalAmount,
         string paymentTerms,
         string deliveryNote,
-        string advisorName,
+        string? advisorName,
         string clientRuc,
         string clientCity,
         string clientAddress,
@@ -1393,19 +1743,48 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         int? parentQuoteId = null,
         int version = 1,
         string origin = "asesor",
-        double ivaRate = 15.0)
+        double ivaRate = 15.0,
+        string actorType = "advisor",
+        string? actorName = null)
     {
         try
         {
             await using var connection = await OpenConnectionAsync();
-            await using var tx = await connection.BeginTransactionAsync();
+            await using var tx = (SqliteTransaction)await connection.BeginTransactionAsync();
+
+            var normalizedStatus = (status ?? "pendiente").Trim().ToLowerInvariant();
+            if (normalizedStatus is not ("pendiente" or "aprobado" or "anulado"))
+            {
+                throw new InvalidOperationException($"Estado documental inválido: '{status}'.");
+            }
+
+            if (parentQuoteId.HasValue && parentQuoteId.Value > 0)
+            {
+                await using var parentChkCmd = connection.CreateCommand();
+                parentChkCmd.Transaction = tx;
+                parentChkCmd.CommandText = "SELECT Status, COALESCE(QuoteNumber, '') FROM Quotations WHERE Id = @ParentId LIMIT 1;";
+                parentChkCmd.Parameters.AddWithValue("@ParentId", parentQuoteId.Value);
+                await using var pReader = await parentChkCmd.ExecuteReaderAsync();
+                if (!await pReader.ReadAsync())
+                {
+                    await tx.RollbackAsync();
+                    throw new InvalidOperationException($"No existe la proforma padre (Id={parentQuoteId.Value}).");
+                }
+                var parentStatus = pReader.IsDBNull(0) ? "" : pReader.GetString(0);
+                var parentNo = pReader.IsDBNull(1) ? parentQuoteId.Value.ToString() : pReader.GetString(1);
+                if (!string.Equals(parentStatus, "aprobado", StringComparison.OrdinalIgnoreCase))
+                {
+                    await tx.RollbackAsync();
+                    throw new InvalidOperationException($"Solo se pueden generar nuevas versiones desde una proforma en estado 'aprobado'. La proforma #{parentNo} está en estado '{parentStatus}'.");
+                }
+            }
 
             var prefix = DateTime.UtcNow.AddHours(-5).ToString("yyyyMM");
             var quoteNumber = customQuoteNumber;
             if (string.IsNullOrWhiteSpace(quoteNumber))
             {
                 await using var nextCmd = connection.CreateCommand();
-                nextCmd.Transaction = (SqliteTransaction)tx;
+                nextCmd.Transaction = tx;
                 nextCmd.CommandText = "SELECT COALESCE(MAX(Id), 0) + 1 FROM Quotations;";
                 var nextSeq = Convert.ToInt64(await nextCmd.ExecuteScalarAsync() ?? 1);
                 quoteNumber = $"{prefix}{nextSeq:D6}";
@@ -1416,8 +1795,14 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             var safeOrigin = string.Equals(origin, "sistema", StringComparison.OrdinalIgnoreCase) ? "sistema" : "asesor";
             var safeIvaRate = Math.Clamp(ivaRate, 0.0, 100.0);
             var pdfPath = $"proformas/Cotizacion_{quoteNumber}.pdf";
+            var effectiveAdvisor = string.IsNullOrWhiteSpace(advisorName) ? null : advisorName.Trim();
+            if (safeOrigin == "sistema" && normalizedStatus == "pendiente")
+            {
+                effectiveAdvisor = null;
+            }
+
             await using var insCmd = connection.CreateCommand();
-            insCmd.Transaction = (SqliteTransaction)tx;
+            insCmd.Transaction = tx;
             insCmd.CommandText = """
                 INSERT INTO Quotations (
                     CustomerNumber, CustomerName, TotalAmount, Status, ItemsJson,
@@ -1436,7 +1821,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             insCmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
             insCmd.Parameters.AddWithValue("@CustomerName", customerName);
             insCmd.Parameters.AddWithValue("@TotalAmount", totalAmount);
-            insCmd.Parameters.AddWithValue("@Status", status);
+            insCmd.Parameters.AddWithValue("@Status", normalizedStatus);
             insCmd.Parameters.AddWithValue("@ItemsJson", itemsJson);
             insCmd.Parameters.AddWithValue("@QuoteNumber", quoteNumber);
             insCmd.Parameters.AddWithValue("@Subtotal", subtotal);
@@ -1444,7 +1829,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             insCmd.Parameters.AddWithValue("@IvaAmount", ivaAmount);
             insCmd.Parameters.AddWithValue("@PaymentTerms", paymentTerms);
             insCmd.Parameters.AddWithValue("@DeliveryNote", deliveryNote);
-            insCmd.Parameters.AddWithValue("@AdvisorName", advisorName);
+            insCmd.Parameters.AddWithValue("@AdvisorName", (object?)effectiveAdvisor ?? DBNull.Value);
             insCmd.Parameters.AddWithValue("@PdfPath", pdfPath);
             insCmd.Parameters.AddWithValue("@ClientRuc", clientRuc);
             insCmd.Parameters.AddWithValue("@ClientCity", clientCity);
@@ -1457,23 +1842,64 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
             var id = Convert.ToInt32(await insCmd.ExecuteScalarAsync() ?? 0);
 
-            if (parentQuoteId.HasValue && parentQuoteId.Value > 0)
+            var resolvedActorType = safeOrigin == "sistema" && normalizedStatus == "pendiente"
+                ? "ia"
+                : NormalizeActorType(actorType);
+            var resolvedActorName = resolvedActorType == "ia"
+                ? "AgentePower IA"
+                : (!string.IsNullOrWhiteSpace(actorName)
+                    ? actorName.Trim()
+                    : (!string.IsNullOrWhiteSpace(effectiveAdvisor) ? effectiveAdvisor : "Asesor comercial"));
+
+            await RecordQuotationStatusChangeAsync(
+                connection,
+                tx,
+                id,
+                fromStatus: null,
+                toStatus: normalizedStatus,
+                actorType: resolvedActorType,
+                actorName: resolvedActorName,
+                reasonCode: null,
+                reasonNote: parentQuoteId.HasValue ? $"Nueva versión v{safeVersion}" : null);
+
+            if (parentQuoteId.HasValue && parentQuoteId.Value > 0 && normalizedStatus == "aprobado")
             {
                 await using var supCmd = connection.CreateCommand();
-                supCmd.Transaction = (SqliteTransaction)tx;
+                supCmd.Transaction = tx;
                 supCmd.CommandText = """
                     UPDATE Quotations
-                    SET Status = 'superseded',
-                        ClosedAt = CURRENT_TIMESTAMP
+                    SET Status = 'anulado',
+                        ClosedAt = CURRENT_TIMESTAMP,
+                        UpdatedAt = CURRENT_TIMESTAMP
                     WHERE Id = @ParentId
-                      AND Status IN ('draft', 'pending_approval', 'sent', 'expired');
+                      AND Status = 'aprobado';
                 """;
                 supCmd.Parameters.AddWithValue("@ParentId", parentQuoteId.Value);
-                await supCmd.ExecuteNonQueryAsync();
+                var supAffected = await supCmd.ExecuteNonQueryAsync();
+                if (supAffected <= 0)
+                {
+                    await tx.RollbackAsync();
+                    throw new InvalidOperationException("No se pudo reemplazar la proforma padre porque cambió de estado simultáneamente.");
+                }
+
+                await RecordQuotationStatusChangeAsync(
+                    connection,
+                    tx,
+                    parentQuoteId.Value,
+                    fromStatus: "aprobado",
+                    toStatus: "anulado",
+                    actorType: resolvedActorType,
+                    actorName: resolvedActorName,
+                    reasonCode: "superseded",
+                    reasonNote: quoteNumber);
             }
 
             await tx.CommitAsync();
             return (id, quoteNumber);
+        }
+        catch (InvalidOperationException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1664,7 +2090,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         TotalAmount: reader.GetDouble(9),
         PaymentTerms: reader.GetString(10),
         DeliveryNote: reader.GetString(11),
-        AdvisorName: reader.GetString(12),
+        AdvisorName: reader.IsDBNull(12) ? null : reader.GetString(12),
         ClientRuc: reader.GetString(13),
         ClientCity: reader.GetString(14),
         ClientAddress: reader.GetString(15),
@@ -1683,7 +2109,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         COALESCE(QuoteNumber, ''),
         CustomerNumber,
         COALESCE(CustomerName, CustomerNumber),
-        COALESCE(Status, 'draft'),
+        COALESCE(Status, 'pendiente'),
         COALESCE(ItemsJson, '[]'),
         COALESCE(Subtotal, 0),
         COALESCE(Discount, 0),
@@ -1691,7 +2117,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         TotalAmount,
         COALESCE(PaymentTerms, 'CONTADO'),
         COALESCE(DeliveryNote, ''),
-        COALESCE(AdvisorName, 'Ing. Kely Pacalla'),
+        AdvisorName,
         COALESCE(ClientRuc, 'N/A'),
         COALESCE(ClientCity, 'GUAYAQUIL'),
         COALESCE(ClientAddress, 'N/A'),
@@ -1749,7 +2175,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             cmd.CommandText = $"""
                 SELECT {QuotationSelectColumns}
                 FROM Quotations
-                WHERE Status = 'pending_approval'
+                WHERE Status = 'pendiente'
                   AND (@CustomerNumber = '' OR CustomerNumber = @CustomerNumber)
                 ORDER BY CreatedAt DESC, Id DESC
                 LIMIT @Limit;
@@ -1770,7 +2196,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     }
 
     /// <summary>
-    /// Lista las proformas enviadas que siguen vigentes (Status='sent' y no vencidas).
+    /// Lista las proformas aprobadas que siguen vigentes (Status='aprobado' y no vencidas).
     /// </summary>
     public async Task<List<QuotationRecord>> GetActiveSentQuotationsAsync(string? customerNumber = null, int limit = 20)
     {
@@ -1782,7 +2208,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             cmd.CommandText = $"""
                 SELECT {QuotationSelectColumns}
                 FROM Quotations
-                WHERE Status = 'sent'
+                WHERE Status = 'aprobado'
                   AND (ValidUntil IS NULL OR ValidUntil >= CURRENT_TIMESTAMP)
                   AND (@CustomerNumber = '' OR CustomerNumber = @CustomerNumber)
                 ORDER BY CreatedAt DESC, Id DESC
@@ -1804,7 +2230,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     }
 
     /// <summary>
-    /// Transiciona atómicamente el estado de una proforma (ej. pending_approval -> sent/rejected) para evitar envíos duplicados.
+    /// Transiciona atómicamente el estado de una proforma (ej. pendiente -> aprobado/anulado) y registra QuotationStatusHistory en la misma transacción.
     /// </summary>
     public async Task<bool> TryTransitionQuotationStatusAsync(
         string quoteNumber,
@@ -1818,13 +2244,46 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         string? deliveryNote = null,
         int? validityDays = null,
         string? lostReason = null,
-        double? ivaRate = null)
+        double? ivaRate = null,
+        string actorType = "advisor",
+        string? actorName = null,
+        string? reasonCode = null,
+        string? reasonNote = null)
     {
         if (string.IsNullOrWhiteSpace(quoteNumber)) return false;
         try
         {
             await using var connection = await OpenConnectionAsync();
+            await using var tx = (SqliteTransaction)await connection.BeginTransactionAsync();
+
+            var cleanQuoteNo = quoteNumber.Trim();
+            int quoteId;
+            int? parentQuoteId;
+            await using (var selCmd = connection.CreateCommand())
+            {
+                selCmd.Transaction = tx;
+                selCmd.CommandText = """
+                    SELECT Id, ParentQuoteId
+                    FROM Quotations
+                    WHERE QuoteNumber = @QuoteNumber
+                      AND Status = @ExpectedStatus
+                    ORDER BY Id DESC
+                    LIMIT 1;
+                """;
+                selCmd.Parameters.AddWithValue("@QuoteNumber", cleanQuoteNo);
+                selCmd.Parameters.AddWithValue("@ExpectedStatus", expectedStatus);
+                await using var reader = await selCmd.ExecuteReaderAsync();
+                if (!await reader.ReadAsync())
+                {
+                    await tx.RollbackAsync();
+                    return false;
+                }
+                quoteId = reader.GetInt32(0);
+                parentQuoteId = reader.IsDBNull(1) ? null : reader.GetInt32(1);
+            }
+
             await using var cmd = connection.CreateCommand();
+            cmd.Transaction = tx;
             cmd.CommandText = """
                 UPDATE Quotations
                 SET Status = @NewStatus,
@@ -1838,37 +2297,283 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     ValidityDays = COALESCE(@ValidityDays, ValidityDays),
                     LostReason = COALESCE(@LostReason, LostReason),
                     ValidUntil = CASE
-                        WHEN @NewStatus = 'sent' THEN datetime('now', '+' || CAST(COALESCE(@ValidityDays, ValidityDays, 7) AS TEXT) || ' days')
+                        WHEN @NewStatus = 'aprobado' THEN datetime('now', '+' || CAST(COALESCE(@ValidityDays, ValidityDays, 7) AS TEXT) || ' days')
                         ELSE ValidUntil
                     END,
                     ClosedAt = CASE
-                        WHEN @NewStatus IN ('won', 'lost', 'rejected', 'superseded', 'expired') THEN CURRENT_TIMESTAMP
+                        WHEN @NewStatus IN ('won', 'lost', 'anulado') THEN CURRENT_TIMESTAMP
                         ELSE ClosedAt
                     END,
                     UpdatedAt = CURRENT_TIMESTAMP
-                WHERE QuoteNumber = @QuoteNumber
+                WHERE Id = @Id
                   AND Status = @ExpectedStatus;
             """;
+            cmd.Parameters.AddWithValue("@Id", quoteId);
             cmd.Parameters.AddWithValue("@NewStatus", newStatus);
             cmd.Parameters.AddWithValue("@ExpectedStatus", expectedStatus);
-            cmd.Parameters.AddWithValue("@QuoteNumber", quoteNumber.Trim());
             cmd.Parameters.AddWithValue("@Subtotal", subtotal.HasValue ? subtotal.Value : DBNull.Value);
             cmd.Parameters.AddWithValue("@Discount", discount.HasValue ? discount.Value : DBNull.Value);
             cmd.Parameters.AddWithValue("@IvaAmount", ivaAmount.HasValue ? ivaAmount.Value : DBNull.Value);
             cmd.Parameters.AddWithValue("@TotalAmount", totalAmount.HasValue ? totalAmount.Value : DBNull.Value);
             cmd.Parameters.AddWithValue("@IvaRate", ivaRate.HasValue ? Math.Clamp(ivaRate.Value, 0.0, 100.0) : DBNull.Value);
-            cmd.Parameters.AddWithValue("@AdvisorName", (object?)advisorName ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@AdvisorName", string.IsNullOrWhiteSpace(advisorName) ? DBNull.Value : advisorName.Trim());
             cmd.Parameters.AddWithValue("@DeliveryNote", (object?)deliveryNote ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@ValidityDays", validityDays.HasValue ? Math.Clamp(validityDays.Value, 1, 90) : DBNull.Value);
             cmd.Parameters.AddWithValue("@LostReason", string.IsNullOrWhiteSpace(lostReason) ? DBNull.Value : lostReason.Trim());
             var affected = await cmd.ExecuteNonQueryAsync();
-            return affected > 0;
+            if (affected <= 0)
+            {
+                await tx.RollbackAsync();
+                return false;
+            }
+
+            var resolvedActorType = NormalizeActorType(actorType);
+            var resolvedActorName = !string.IsNullOrWhiteSpace(actorName)
+                ? actorName.Trim()
+                : (!string.IsNullOrWhiteSpace(advisorName) ? advisorName.Trim() : "Asesor comercial");
+
+            await RecordQuotationStatusChangeAsync(
+                connection,
+                tx,
+                quoteId,
+                fromStatus: expectedStatus,
+                toStatus: newStatus,
+                actorType: resolvedActorType,
+                actorName: resolvedActorName,
+                reasonCode: reasonCode,
+                reasonNote: reasonNote);
+
+            if (string.Equals(newStatus, "aprobado", StringComparison.OrdinalIgnoreCase) &&
+                parentQuoteId.HasValue &&
+                parentQuoteId.Value > 0)
+            {
+                await using var supCmd = connection.CreateCommand();
+                supCmd.Transaction = tx;
+                supCmd.CommandText = """
+                    UPDATE Quotations
+                    SET Status = 'anulado',
+                        ClosedAt = CURRENT_TIMESTAMP,
+                        UpdatedAt = CURRENT_TIMESTAMP
+                    WHERE Id = @ParentId
+                      AND Status = 'aprobado';
+                """;
+                supCmd.Parameters.AddWithValue("@ParentId", parentQuoteId.Value);
+                var supAffected = await supCmd.ExecuteNonQueryAsync();
+                if (supAffected > 0)
+                {
+                    await RecordQuotationStatusChangeAsync(
+                        connection,
+                        tx,
+                        parentQuoteId.Value,
+                        fromStatus: "aprobado",
+                        toStatus: "anulado",
+                        actorType: resolvedActorType,
+                        actorName: resolvedActorName,
+                        reasonCode: "superseded",
+                        reasonNote: cleanQuoteNo);
+                }
+            }
+
+            await tx.CommitAsync();
+            return true;
         }
         catch (Exception ex)
         {
             Console.WriteLine($"[ERROR PROFORMA TRANSITION] {ex.Message}");
             return false;
         }
+    }
+
+    /// <summary>
+    /// Anula una proforma en estado 'pendiente' o 'aprobado' y registra el evento en QuotationStatusHistory dentro de una transacción.
+    /// </summary>
+    public async Task<QuotationCancelStoreResult> CancelQuotationAsync(
+        string quoteNumber,
+        string reasonCode,
+        string? reasonNote,
+        string actorType,
+        string actorName)
+    {
+        var cleanQuoteNo = (quoteNumber ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(cleanQuoteNo))
+        {
+            return new QuotationCancelStoreResult(false, 400, "Número de proforma inválido.");
+        }
+        if (!IsValidCancelReasonCode(reasonCode))
+        {
+            return new QuotationCancelStoreResult(false, 400, $"Código de motivo inválido: '{reasonCode}'.");
+        }
+
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var tx = (SqliteTransaction)await connection.BeginTransactionAsync();
+
+            int quoteId;
+            string currentStatus;
+            string customerNumber;
+            await using (var selCmd = connection.CreateCommand())
+            {
+                selCmd.Transaction = tx;
+                selCmd.CommandText = """
+                    SELECT Id, COALESCE(Status, 'pendiente'), CustomerNumber
+                    FROM Quotations
+                    WHERE QuoteNumber = @QuoteNumber
+                    ORDER BY Id DESC
+                    LIMIT 1;
+                """;
+                selCmd.Parameters.AddWithValue("@QuoteNumber", cleanQuoteNo);
+                await using var reader = await selCmd.ExecuteReaderAsync();
+                if (!await reader.ReadAsync())
+                {
+                    await tx.RollbackAsync();
+                    return new QuotationCancelStoreResult(false, 404, $"No encontré la proforma '{cleanQuoteNo}'.");
+                }
+                quoteId = reader.GetInt32(0);
+                currentStatus = reader.GetString(1);
+                customerNumber = reader.GetString(2);
+            }
+
+            if (string.Equals(currentStatus, "anulado", StringComparison.OrdinalIgnoreCase))
+            {
+                await tx.RollbackAsync();
+                return new QuotationCancelStoreResult(false, 409, $"La proforma #{cleanQuoteNo} ya se encuentra en estado 'anulado'.", customerNumber, currentStatus);
+            }
+            if (!string.Equals(currentStatus, "pendiente", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(currentStatus, "aprobado", StringComparison.OrdinalIgnoreCase))
+            {
+                await tx.RollbackAsync();
+                return new QuotationCancelStoreResult(false, 409, $"No se puede anular la proforma #{cleanQuoteNo} porque está en estado '{currentStatus}'.", customerNumber, currentStatus);
+            }
+
+            var cleanNote = string.IsNullOrWhiteSpace(reasonNote) ? null : reasonNote.Trim();
+            await using var updCmd = connection.CreateCommand();
+            updCmd.Transaction = tx;
+            updCmd.CommandText = """
+                UPDATE Quotations
+                SET Status = 'anulado',
+                    ClosedAt = CURRENT_TIMESTAMP,
+                    LostReason = COALESCE(@ReasonNote, LostReason),
+                    UpdatedAt = CURRENT_TIMESTAMP
+                WHERE Id = @Id
+                  AND Status = @ExpectedStatus;
+            """;
+            updCmd.Parameters.AddWithValue("@Id", quoteId);
+            updCmd.Parameters.AddWithValue("@ExpectedStatus", currentStatus);
+            updCmd.Parameters.AddWithValue("@ReasonNote", (object?)cleanNote ?? DBNull.Value);
+            var affected = await updCmd.ExecuteNonQueryAsync();
+            if (affected <= 0)
+            {
+                await tx.RollbackAsync();
+                return new QuotationCancelStoreResult(false, 409, $"La proforma #{cleanQuoteNo} fue modificada simultáneamente.", customerNumber, currentStatus);
+            }
+
+            await RecordQuotationStatusChangeAsync(
+                connection,
+                tx,
+                quoteId,
+                fromStatus: currentStatus,
+                toStatus: "anulado",
+                actorType: NormalizeActorType(actorType),
+                actorName: string.IsNullOrWhiteSpace(actorName) ? "Asesor comercial" : actorName.Trim(),
+                reasonCode: reasonCode,
+                reasonNote: cleanNote);
+
+            await tx.CommitAsync();
+            return new QuotationCancelStoreResult(true, 200, "OK", customerNumber, currentStatus);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR CANCEL QUOTATION] {ex.Message}");
+            return new QuotationCancelStoreResult(false, 500, $"Error al anular la proforma: {ex.Message}");
+        }
+    }
+
+    public async Task<List<QuotationStatusHistoryRecord>> GetQuotationStatusHistoryByNumberAsync(string quoteNumber)
+    {
+        var list = new List<QuotationStatusHistoryRecord>();
+        if (string.IsNullOrWhiteSpace(quoteNumber)) return list;
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT h.Id, h.QuotationId, h.FromStatus, h.ToStatus, h.ActorType, h.ActorName, h.ReasonCode, h.ReasonNote, h.CreatedAt
+                FROM QuotationStatusHistory h
+                INNER JOIN Quotations q ON q.Id = h.QuotationId
+                WHERE q.QuoteNumber = @QuoteNumber
+                ORDER BY h.CreatedAt DESC, h.Id DESC;
+            """;
+            cmd.Parameters.AddWithValue("@QuoteNumber", quoteNumber.Trim());
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                list.Add(new QuotationStatusHistoryRecord(
+                    Id: reader.GetInt32(0),
+                    QuotationId: reader.GetInt32(1),
+                    FromStatus: reader.IsDBNull(2) ? null : reader.GetString(2),
+                    ToStatus: reader.GetString(3),
+                    ActorType: reader.GetString(4),
+                    ActorName: reader.GetString(5),
+                    ReasonCode: reader.IsDBNull(6) ? null : reader.GetString(6),
+                    ReasonNote: reader.IsDBNull(7) ? null : reader.GetString(7),
+                    CreatedAt: reader.GetString(8)
+                ));
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR QUOTATION HISTORY] {ex.Message}");
+        }
+        return list;
+    }
+
+    public async Task<Dictionary<int, QuotationStatusHistoryRecord>> GetLatestStatusHistoryMapAsync(IEnumerable<int> quotationIds)
+    {
+        var map = new Dictionary<int, QuotationStatusHistoryRecord>();
+        var idList = quotationIds.Where(id => id > 0).Distinct().ToList();
+        if (idList.Count == 0) return map;
+
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            var paramNames = new List<string>(idList.Count);
+            for (var i = 0; i < idList.Count; i++)
+            {
+                var pName = $"@Id{i}";
+                paramNames.Add(pName);
+                cmd.Parameters.AddWithValue(pName, idList[i]);
+            }
+            cmd.CommandText = $"""
+                SELECT Id, QuotationId, FromStatus, ToStatus, ActorType, ActorName, ReasonCode, ReasonNote, CreatedAt
+                FROM QuotationStatusHistory
+                WHERE QuotationId IN ({string.Join(", ", paramNames)})
+                ORDER BY CreatedAt DESC, Id DESC;
+            """;
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                var qId = reader.GetInt32(1);
+                if (map.ContainsKey(qId)) continue;
+                map[qId] = new QuotationStatusHistoryRecord(
+                    Id: reader.GetInt32(0),
+                    QuotationId: qId,
+                    FromStatus: reader.IsDBNull(2) ? null : reader.GetString(2),
+                    ToStatus: reader.GetString(3),
+                    ActorType: reader.GetString(4),
+                    ActorName: reader.GetString(5),
+                    ReasonCode: reader.IsDBNull(6) ? null : reader.GetString(6),
+                    ReasonNote: reader.IsDBNull(7) ? null : reader.GetString(7),
+                    CreatedAt: reader.GetString(8)
+                );
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR LATEST HISTORY MAP] {ex.Message}");
+        }
+        return map;
     }
 
     /// <summary>
@@ -1906,7 +2611,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     DeliveryNote = @DeliveryNote,
                     UpdatedAt = CURRENT_TIMESTAMP
                 WHERE Id = @Id
-                  AND Status = 'pending_approval';
+                  AND Status = 'pendiente';
             """;
             cmd.Parameters.AddWithValue("@Id", quotationId);
             cmd.Parameters.AddWithValue("@CustomerName", customerName);
@@ -2192,49 +2897,74 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     }
 
     /// <summary>
-    /// Marca como 'expired' todas las proformas abiertas (pending_approval/sent) cuya vigencia ValidUntil ya expiró
-    /// y recalcula de inmediato DealValue de los contactos afectados.
+    /// Marca como 'anulado' (ReasonCode = 'expired') todas las proformas en estado 'aprobado' cuya vigencia ValidUntil ya expiró,
+    /// registra el evento en QuotationStatusHistory dentro de la misma transacción y recalcula DealValue de los contactos afectados.
     /// </summary>
     public async Task<int> ExpireOverdueQuotationsAsync()
     {
         try
         {
-            List<string> affectedCustomers = [];
-            int affected;
+            var expiredRows = new List<(int Id, string CustomerNumber)>();
+            int affected = 0;
             await using (var connection = await OpenConnectionAsync())
             {
+                await using var tx = (SqliteTransaction)await connection.BeginTransactionAsync();
+
                 await using (var selCmd = connection.CreateCommand())
                 {
+                    selCmd.Transaction = tx;
                     selCmd.CommandText = """
-                        SELECT DISTINCT CustomerNumber
+                        SELECT Id, CustomerNumber
                         FROM Quotations
-                        WHERE Status IN ('pending_approval', 'sent')
+                        WHERE Status = 'aprobado'
                           AND ValidUntil IS NOT NULL
                           AND ValidUntil < CURRENT_TIMESTAMP;
                     """;
                     await using var reader = await selCmd.ExecuteReaderAsync();
                     while (await reader.ReadAsync())
                     {
-                        var num = reader.IsDBNull(0) ? "" : reader.GetString(0);
-                        if (!string.IsNullOrWhiteSpace(num)) affectedCustomers.Add(num);
+                        var id = reader.GetInt32(0);
+                        var num = reader.IsDBNull(1) ? "" : reader.GetString(1);
+                        expiredRows.Add((id, num));
                     }
                 }
 
-                await using var cmd = connection.CreateCommand();
-                cmd.CommandText = """
-                    UPDATE Quotations
-                    SET Status = 'expired',
-                        ClosedAt = CURRENT_TIMESTAMP
-                    WHERE Status IN ('pending_approval', 'sent')
-                      AND ValidUntil IS NOT NULL
-                      AND ValidUntil < CURRENT_TIMESTAMP;
-                """;
-                affected = await cmd.ExecuteNonQueryAsync();
+                foreach (var (quoteId, _) in expiredRows)
+                {
+                    await using var updCmd = connection.CreateCommand();
+                    updCmd.Transaction = tx;
+                    updCmd.CommandText = """
+                        UPDATE Quotations
+                        SET Status = 'anulado',
+                            ClosedAt = CURRENT_TIMESTAMP,
+                            UpdatedAt = CURRENT_TIMESTAMP
+                        WHERE Id = @Id
+                          AND Status = 'aprobado';
+                    """;
+                    updCmd.Parameters.AddWithValue("@Id", quoteId);
+                    var rowAffected = await updCmd.ExecuteNonQueryAsync();
+                    if (rowAffected > 0)
+                    {
+                        affected += rowAffected;
+                        await RecordQuotationStatusChangeAsync(
+                            connection,
+                            tx,
+                            quoteId,
+                            fromStatus: "aprobado",
+                            toStatus: "anulado",
+                            actorType: "system",
+                            actorName: "Sistema automático",
+                            reasonCode: "expired",
+                            reasonNote: "Vigencia vencida automáticamente");
+                    }
+                }
+
+                await tx.CommitAsync();
             }
 
-            if (affected > 0 && affectedCustomers.Count > 0)
+            if (affected > 0)
             {
-                foreach (var num in affectedCustomers)
+                foreach (var num in expiredRows.Select(r => r.CustomerNumber).Where(n => !string.IsNullOrWhiteSpace(n)).Distinct())
                 {
                     await RecalculateOpenDealValueAsync(num);
                 }
@@ -2249,7 +2979,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     }
 
     /// <summary>
-    /// Recalcula DealValue en Contacts sumando solo proformas activas vigentes (sin vencidas, reemplazadas ni rechazadas).
+    /// Recalcula DealValue en Contacts sumando solo proformas activas vigentes en estado 'aprobado'.
     /// </summary>
     public async Task<double> RecalculateOpenDealValueAsync(string customerNumber)
     {
@@ -2261,7 +2991,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 SELECT COALESCE(SUM(TotalAmount), 0.0)
                 FROM Quotations
                 WHERE CustomerNumber = @Num
-                  AND Status IN ('pending_approval', 'sent')
+                  AND Status = 'aprobado'
                   AND (ValidUntil IS NULL OR ValidUntil >= CURRENT_TIMESTAMP);
             """;
             sumCmd.Parameters.AddWithValue("@Num", customerNumber);

@@ -14,7 +14,8 @@ public record QuotationActionResult(
     bool Success,
     string Message,
     double TotalAmount = 0,
-    string DispatchStatus = ""
+    string DispatchStatus = "",
+    int StatusCode = 200
 );
 
 public record WhatsAppWebhookPayload(
@@ -101,7 +102,16 @@ public record WhatsAppDocument(
 public record QuotationApprovalApiPayload(
     [property: JsonPropertyName("discountPercent")] double? DiscountPercent,
     [property: JsonPropertyName("deliveryNote")] string? DeliveryNote,
-    [property: JsonPropertyName("ivaRate")] decimal? IvaRate = null
+    [property: JsonPropertyName("ivaRate")] decimal? IvaRate = null,
+    [property: JsonPropertyName("advisorName")] string? AdvisorName = null,
+    [property: JsonPropertyName("actorType")] string? ActorType = null
+);
+
+public record QuotationCancelApiPayload(
+    [property: JsonPropertyName("reasonCode")] string? ReasonCode = null,
+    [property: JsonPropertyName("reasonNote")] string? ReasonNote = null,
+    [property: JsonPropertyName("advisorName")] string? AdvisorName = null,
+    [property: JsonPropertyName("actorType")] string? ActorType = null
 );
 
 public record ResumeBotApiPayload(
@@ -141,7 +151,8 @@ public record ProformaApiPayload(
     [property: JsonPropertyName("validityDays")] int? ValidityDays = null,
     [property: JsonPropertyName("parentQuoteNumber")] string? ParentQuoteNumber = null,
     [property: JsonPropertyName("quoteNumber")] string? QuoteNumber = null,
-    [property: JsonPropertyName("ivaRate")] decimal? IvaRate = null
+    [property: JsonPropertyName("ivaRate")] decimal? IvaRate = null,
+    [property: JsonPropertyName("actorType")] string? ActorType = null
 )
 {
     public ProformaRequest ToProformaRequest(string status) => new(
@@ -164,10 +175,13 @@ public record ProformaApiPayload(
         DeliveryNote: string.IsNullOrWhiteSpace(DeliveryNote) ? "TIEMPO DE ENTREGA INMEDIATO" : DeliveryNote.Trim(),
         Warranty: string.IsNullOrWhiteSpace(Warranty) ? "12 MESES" : Warranty.Trim(),
         PaymentTerms: string.IsNullOrWhiteSpace(PaymentTerms) ? "CONTADO" : PaymentTerms.Trim(),
-        AdvisorName: string.IsNullOrWhiteSpace(AdvisorName) ? "Ing. Kely Pacalla" : AdvisorName.Trim(),
+        AdvisorName: string.IsNullOrWhiteSpace(AdvisorName)
+            ? (string.Equals(status, "pendiente", StringComparison.OrdinalIgnoreCase) ? null : "Ing. Kely Pacalla")
+            : AdvisorName.Trim(),
         Status: status,
         ValidityDays: ValidityDays is > 0 ? Math.Clamp(ValidityDays.Value, 1, 90) : 7,
         ParentQuoteNumber: string.IsNullOrWhiteSpace(ParentQuoteNumber) ? null : ParentQuoteNumber.Trim(),
-        IvaRate: Math.Clamp(IvaRate ?? 15m, 0m, 100m)
+        IvaRate: Math.Clamp(IvaRate ?? 15m, 0m, 100m),
+        ActorType: string.IsNullOrWhiteSpace(ActorType) ? "advisor" : ActorType.Trim()
     );
 }

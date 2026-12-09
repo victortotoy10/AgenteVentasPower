@@ -196,17 +196,26 @@ public sealed class AdvisorCommandService(
             sb.AppendLine($"• *Subtotal:* ${q.Subtotal:0.00} | *Desc:* ${q.Discount:0.00} | *IVA ({ivaLabel}%):* ${q.IvaAmount:0.00}");
             sb.AppendLine($"• *TOTAL:* *${q.TotalAmount:0.00} USD*");
 
-            if (string.Equals(q.Status, "pending_approval", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(q.Status, "pendiente", StringComparison.OrdinalIgnoreCase))
             {
                 sb.AppendLine($"\n`/aprobar {q.QuoteNumber}` | `/aprobar {q.QuoteNumber} desc 10` | `/rechazar {q.QuoteNumber} <motivo>`");
             }
-            else if (string.Equals(q.Status, "sent", StringComparison.OrdinalIgnoreCase))
+            else if (string.Equals(q.Status, "aprobado", StringComparison.OrdinalIgnoreCase))
             {
                 sb.AppendLine($"\n`/ganada {q.QuoteNumber}` | `/perdida {q.QuoteNumber} <motivo>`");
             }
-            else if (string.Equals(q.Status, "expired", StringComparison.OrdinalIgnoreCase))
+            else if (string.Equals(q.Status, "anulado", StringComparison.OrdinalIgnoreCase))
             {
-                sb.AppendLine($"\n⏰ _Vencida._ Si ya pagó: `/ganada {q.QuoteNumber} confirmar` (o reemite desde CRM).");
+                var histMap = await quotationStore.GetLatestStatusHistoryMapAsync([q.Id]);
+                var reasonCode = histMap.TryGetValue(q.Id, out var hist) ? hist.ReasonCode : null;
+                if (string.Equals(reasonCode, "expired", StringComparison.OrdinalIgnoreCase))
+                {
+                    sb.AppendLine($"\n⏰ _Vencida._ Si ya pagó: `/ganada {q.QuoteNumber} confirmar` (o reemite desde CRM).");
+                }
+                else
+                {
+                    sb.AppendLine($"\n🗑️ _Anulada_ ({reasonCode ?? "sin motivo"}).");
+                }
             }
 
             await ReplyAndAuditAsync(sb.ToString().TrimEnd(), success: true, target: q.CustomerNumber, quote: q.QuoteNumber);
@@ -240,11 +249,15 @@ public sealed class AdvisorCommandService(
                 }
             }
 
+            var actorType = string.Equals(advisor.Role, "supervisor", StringComparison.OrdinalIgnoreCase)
+                ? "sales_manager"
+                : "advisor";
             var res = await quotationService.ApproveAndSendAsync(
                 quoteNo,
                 discountPct,
                 maxDiscountPercent: advisor.MaxDiscountPercent,
-                approverName: advisor.Name);
+                approverName: advisor.Name,
+                actorType: actorType);
             await ReplyAndAuditAsync(res.Message, success: res.Success, quote: quoteNo);
             return;
         }
@@ -259,7 +272,10 @@ public sealed class AdvisorCommandService(
 
             var quoteNo = new string(tokens[1].Where(char.IsLetterOrDigit).ToArray());
             var reason = tokens.Length >= 3 ? string.Join(' ', tokens.Skip(2)).Trim() : null;
-            var res = await quotationService.RejectAsync(quoteNo, reason);
+            var actorType = string.Equals(advisor.Role, "supervisor", StringComparison.OrdinalIgnoreCase)
+                ? "sales_manager"
+                : "advisor";
+            var res = await quotationService.RejectAsync(quoteNo, reason, advisor.Name, actorType);
             await ReplyAndAuditAsync(res.Message, success: res.Success, quote: quoteNo);
             return;
         }

@@ -27,13 +27,14 @@ public record ProformaRequest(
     string DeliveryNote = "TIEMPO DE ENTREGA INMEDIATO",
     string Warranty = "12 MESES",
     string PaymentTerms = "CONTADO",
-    string AdvisorName = "Ing. Kely Pacalla",
-    string Status = "sent",
+    string? AdvisorName = null,
+    string Status = "aprobado",
     int ValidityDays = 7,
     int Version = 1,
     string? ParentQuoteNumber = null,
     string Origin = "asesor",
-    decimal IvaRate = 15m
+    decimal IvaRate = 15m,
+    string ActorType = "advisor"
 );
 
 public record ProformaTotals(
@@ -265,8 +266,7 @@ public class ProformaPdfService : IProformaPdfService
                                 : (it.Name.Contains(it.Code, StringComparison.OrdinalIgnoreCase) ? it.Name : $"{it.Name} - {it.Code}");
 
                             var isDraftUnpriced = price <= 0.0 &&
-                                (string.Equals(req.Status, "pending_approval", StringComparison.OrdinalIgnoreCase) ||
-                                 string.Equals(req.Status, "draft", StringComparison.OrdinalIgnoreCase));
+                                string.Equals(req.Status, "pendiente", StringComparison.OrdinalIgnoreCase);
 
                             table.Cell().Element(c => BodyCellStyle(c, bg)).AlignCenter().Text((i + 1).ToString());
                             table.Cell().Element(c => BodyCellStyle(c, bg)).AlignLeft().Text(itemLabel);
@@ -289,7 +289,7 @@ public class ProformaPdfService : IProformaPdfService
                             AddPairRow(info, "Validez:", $"{validDays} DÍAS (HASTA {validUntilStr})");
                             AddPairRow(info, "Garantía:", string.IsNullOrWhiteSpace(req.Warranty) ? "12 MESES" : req.Warranty);
                             AddPairRow(info, "Forma de Pago:", string.IsNullOrWhiteSpace(req.PaymentTerms) ? "CONTADO" : req.PaymentTerms);
-                            AddPairRow(info, "Usuario:", string.IsNullOrWhiteSpace(req.AdvisorName) ? "Ing. Kely Pacalla" : req.AdvisorName);
+                            AddPairRow(info, "Usuario:", string.IsNullOrWhiteSpace(req.AdvisorName) ? "Por asignar" : req.AdvisorName.Trim());
                             if (req.Version > 1 && !string.IsNullOrWhiteSpace(req.ParentQuoteNumber))
                             {
                                 AddPairRow(info, "Revisión:", $"v{req.Version} (reemplaza #{req.ParentQuoteNumber})");

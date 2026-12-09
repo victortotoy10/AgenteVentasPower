@@ -150,12 +150,13 @@ public sealed class QuotationApprovalService(
                     DeliveryNote: deliveryNote,
                     Warranty: "12 MESES",
                     PaymentTerms: string.IsNullOrWhiteSpace(recentOpenDraft.PaymentTerms) ? "CONTADO / POR DEFINIR" : recentOpenDraft.PaymentTerms,
-                    AdvisorName: string.IsNullOrWhiteSpace(recentOpenDraft.AdvisorName) ? "Ing. Kely Pacalla (Borrador IA)" : recentOpenDraft.AdvisorName,
-                    Status: "pending_approval",
+                    AdvisorName: recentOpenDraft.AdvisorName,
+                    Status: "pendiente",
                     ValidityDays: recentOpenDraft.ValidityDays > 0 ? recentOpenDraft.ValidityDays : options.ProformaValidityDays,
                     Version: recentOpenDraft.Version,
                     Origin: "sistema",
-                    IvaRate: draftIvaRate
+                    IvaRate: draftIvaRate,
+                    ActorType: "ia"
                 );
                 var updatedTotals = proformaService.CalculateTotals(parsedItems, 0.0, 0.0, includeIva: true, ivaRate: draftIvaRate);
                 var updatedItemsJson = SerializeItemsJson(parsedItems);
@@ -200,10 +201,11 @@ public sealed class QuotationApprovalService(
                 DeliveryNote: deliveryNote,
                 Warranty: "12 MESES",
                 PaymentTerms: "CONTADO / POR DEFINIR",
-                AdvisorName: "Ing. Kely Pacalla (Borrador IA)",
-                Status: "pending_approval",
+                AdvisorName: null,
+                Status: "pendiente",
                 ValidityDays: options.ProformaValidityDays,
-                Origin: "sistema"
+                Origin: "sistema",
+                ActorType: "ia"
             );
 
             var result = await CreateAndRenderAsync(req);
@@ -320,28 +322,35 @@ public sealed class QuotationApprovalService(
         string? customDeliveryNote = null,
         double maxDiscountPercent = 50.0,
         string? approverName = null,
-        decimal? ivaRate = null)
+        decimal? ivaRate = null,
+        string actorType = "advisor")
     {
         if (discountPercent < 0 || discountPercent > maxDiscountPercent)
         {
             return new QuotationActionResult(
                 false,
-                $"🚫 Descuento *{discountPercent:0.##}%* supera tu tope autorizado (*{maxDiscountPercent:0.##}%* máx.). Ajusta el porcentaje o solicita autorización de supervisión / CRM.");
+                $"🚫 Descuento *{discountPercent:0.##}%* supera tu tope autorizado (*{maxDiscountPercent:0.##}%* máx.). Ajusta el porcentaje o solicita autorización de supervisión / CRM.",
+                StatusCode: 400);
         }
 
         await quotationStore.ExpireOverdueQuotationsAsync();
         var q = await quotationStore.GetQuotationByNumberAsync(quoteNumber);
         if (q == null)
         {
-            return new QuotationActionResult(false, $"❌ No encontré la proforma `{quoteNumber}`.");
+            return new QuotationActionResult(false, $"❌ No encontré la proforma `{quoteNumber}`.", StatusCode: 404);
         }
-        if (string.Equals(q.Status, "expired", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(q.Status, "anulado", StringComparison.OrdinalIgnoreCase))
         {
-            return new QuotationActionResult(false, $"⏰ La proforma *#{q.QuoteNumber}* ya expiró (perdió vigencia). Emite una nueva versión actualizada desde el Catálogo CRM.", q.TotalAmount);
+            var latestHist = await quotationStore.GetLatestStatusHistoryMapAsync([q.Id]);
+            var reasonCode = latestHist.TryGetValue(q.Id, out var h) ? h.ReasonCode : null;
+            var msg = string.Equals(reasonCode, "expired", StringComparison.OrdinalIgnoreCase)
+                ? $"⏰ La proforma *#{q.QuoteNumber}* fue anulada por vencimiento. Emite una nueva versión actualizada desde el CRM."
+                : $"ℹ️ La proforma *#{q.QuoteNumber}* está en estado `anulado` y no puede aprobarse.";
+            return new QuotationActionResult(false, msg, q.TotalAmount, StatusCode: 409);
         }
-        if (!string.Equals(q.Status, "pending_approval", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(q.Status, "pendiente", StringComparison.OrdinalIgnoreCase))
         {
-            return new QuotationActionResult(false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya está en estado `{q.Status}` y no requiere aprobación.", q.TotalAmount);
+            return new QuotationActionResult(false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya está en estado `{q.Status}` y no requiere aprobación.", q.TotalAmount, StatusCode: 409);
         }
 
         var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
@@ -357,7 +366,7 @@ public sealed class QuotationApprovalService(
 
         if (items.Count == 0)
         {
-            return new QuotationActionResult(false, $"❌ La proforma *#{q.QuoteNumber}* no contiene ítems válidos.");
+            return new QuotationActionResult(false, $"❌ La proforma *#{q.QuoteNumber}* no contiene ítems válidos.", StatusCode: 400);
         }
 
         var unpricedCount = items.Count(i => i.UnitPrice <= 0.0);
@@ -366,11 +375,13 @@ public sealed class QuotationApprovalService(
             return new QuotationActionResult(
                 false,
                 $"⚠️ La proforma *#{q.QuoteNumber}* tiene *{unpricedCount} ítem(s) sin precio ($0.00)* (productos fuera de catálogo o por cotizar). Completa los precios en el CRM ({options.CrmBaseUrl}/proformas) antes de aprobar y enviar al cliente.",
-                q.TotalAmount);
+                q.TotalAmount,
+                StatusCode: 400);
         }
 
         var pct = Math.Clamp(discountPercent, 0.0, maxDiscountPercent);
         var effectiveAdvisor = string.IsNullOrWhiteSpace(approverName) ? "Ing. Kely Pacalla" : approverName.Trim();
+        var effectiveActorType = DatabaseService.NormalizeActorType(actorType);
         var deliveryNote = string.IsNullOrWhiteSpace(customDeliveryNote) ? "TIEMPO DE ENTREGA INMEDIATO" : customDeliveryNote.Trim();
         var validityDays = q.ValidityDays > 0 ? Math.Clamp(q.ValidityDays, 1, 90) : options.ProformaValidityDays;
         var validUntilDisplay = DateTime.UtcNow.AddHours(-5).AddDays(validityDays).ToString("dd/MM/yyyy");
@@ -391,18 +402,19 @@ public sealed class QuotationApprovalService(
             Warranty: "12 MESES",
             PaymentTerms: q.PaymentTerms,
             AdvisorName: effectiveAdvisor,
-            Status: "sent",
+            Status: "aprobado",
             ValidityDays: validityDays,
             Version: q.Version,
-            IvaRate: effectiveIvaRate
+            IvaRate: effectiveIvaRate,
+            ActorType: effectiveActorType
         );
 
         var (pdfBytes, _, fileName) = proformaService.GeneratePdf(req, q.QuoteNumber, totals);
 
         var transitioned = await quotationStore.TryTransitionQuotationStatusAsync(
             quoteNumber: q.QuoteNumber,
-            expectedStatus: "pending_approval",
-            newStatus: "sent",
+            expectedStatus: "pendiente",
+            newStatus: "aprobado",
             subtotal: totals.GrossSubtotal,
             discount: totals.Discount,
             ivaAmount: totals.IvaAmount,
@@ -410,11 +422,13 @@ public sealed class QuotationApprovalService(
             advisorName: effectiveAdvisor,
             deliveryNote: deliveryNote,
             validityDays: validityDays,
-            ivaRate: (double)effectiveIvaRate);
+            ivaRate: (double)effectiveIvaRate,
+            actorType: effectiveActorType,
+            actorName: effectiveAdvisor);
 
         if (!transitioned)
         {
-            return new QuotationActionResult(false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya fue procesada simultáneamente.", totals.Total);
+            return new QuotationActionResult(false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya fue procesada simultáneamente.", totals.Total, StatusCode: 409);
         }
 
         var ivaLabel = effectiveIvaRate > 0m ? $"incl. IVA {ProformaPdfService.FormatIvaRate(effectiveIvaRate)}%" : "sin IVA";
@@ -438,41 +452,60 @@ public sealed class QuotationApprovalService(
         return new QuotationActionResult(true, advisorResult, totals.Total, sent ? "sent_to_whatsapp" : "stored_locally");
     }
 
-    public async Task<QuotationActionResult> RejectAsync(string quoteNumber, string? reason = null)
+    public async Task<QuotationActionResult> CancelAsync(
+        string quoteNumber,
+        string? reasonCode,
+        string? reasonNote = null,
+        string? advisorName = null,
+        string actorType = "advisor")
     {
-        var q = await quotationStore.GetQuotationByNumberAsync(quoteNumber);
-        if (q == null)
+        var normalizedReasonCode = (reasonCode ?? string.Empty).Trim().ToLowerInvariant();
+        if (!DatabaseService.IsValidCancelReasonCode(normalizedReasonCode))
         {
-            return new QuotationActionResult(false, $"❌ No encontré la proforma `{quoteNumber}`.");
-        }
-        if (!string.Equals(q.Status, "pending_approval", StringComparison.OrdinalIgnoreCase))
-        {
-            return new QuotationActionResult(false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya está en estado `{q.Status}`.");
-        }
-
-        var cleanReason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim();
-        var transitioned = await quotationStore.TryTransitionQuotationStatusAsync(
-            quoteNumber: q.QuoteNumber,
-            expectedStatus: "pending_approval",
-            newStatus: "rejected",
-            lostReason: cleanReason);
-
-        if (!transitioned)
-        {
-            return new QuotationActionResult(false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya fue procesada simultáneamente.");
+            return new QuotationActionResult(
+                false,
+                "❌ Debes indicar un reasonCode válido: client_not_interested, client_new_quote, pending_abandoned o advisor_cancelled.",
+                StatusCode: 400);
         }
 
-        await quotationStore.RecalculateOpenDealValueAsync(q.CustomerNumber);
-        var targetStage = await ResolveActivePipelineStageAsync(q.CustomerNumber, "quote_requested");
-        await conversationStore.SetConversationStateAsync(q.CustomerNumber, botActive: false, priority: "high", stage: targetStage);
-        var reasonTxt = string.IsNullOrWhiteSpace(cleanReason) ? "" : $" (Motivo: _{cleanReason}_)";
-        return new QuotationActionResult(true, $"🗑️ Borrador *#{q.QuoteNumber}* descartado{reasonTxt} (no enviado al cliente). Puedes responder o emitir una nueva desde el CRM para `{q.CustomerNumber}`.");
+        var effectiveActor = string.IsNullOrWhiteSpace(advisorName) ? "Ing. Kely Pacalla" : advisorName.Trim();
+        var effectiveActorType = DatabaseService.NormalizeActorType(actorType);
+        var cleanNote = string.IsNullOrWhiteSpace(reasonNote) ? null : reasonNote.Trim();
+
+        var storeRes = await quotationStore.CancelQuotationAsync(
+            quoteNumber: quoteNumber,
+            reasonCode: normalizedReasonCode,
+            reasonNote: cleanNote,
+            actorType: effectiveActorType,
+            actorName: effectiveActor);
+
+        if (!storeRes.Success)
+        {
+            return new QuotationActionResult(false, storeRes.Message, StatusCode: storeRes.StatusCode);
+        }
+
+        if (!string.IsNullOrWhiteSpace(storeRes.CustomerNumber))
+        {
+            await quotationStore.RecalculateOpenDealValueAsync(storeRes.CustomerNumber);
+            var targetStage = await ResolveActivePipelineStageAsync(storeRes.CustomerNumber, "quote_requested");
+            await conversationStore.SetConversationStateAsync(storeRes.CustomerNumber, botActive: false, priority: "high", stage: targetStage);
+        }
+
+        var reasonTxt = string.IsNullOrWhiteSpace(cleanNote) ? $" ({normalizedReasonCode})" : $" ({normalizedReasonCode}: _{cleanNote}_)";
+        return new QuotationActionResult(true, $"🗑️ Proforma *#{quoteNumber}* anulada{reasonTxt}.", StatusCode: 200);
     }
+
+    public Task<QuotationActionResult> RejectAsync(
+        string quoteNumber,
+        string? reason = null,
+        string? advisorName = null,
+        string actorType = "advisor") =>
+        CancelAsync(quoteNumber, "advisor_cancelled", reason, advisorName, actorType);
 
     private async Task<string> ResolveActivePipelineStageAsync(string customerNumber, string fallbackStage)
     {
         var recent = await quotationStore.GetRecentQuotationsForCustomerAsync(customerNumber, limit: 8);
-        return recent.Any(q => string.Equals(q.Status, "sent", StringComparison.OrdinalIgnoreCase))
+        return recent.Any(q => string.Equals(q.Status, "aprobado", StringComparison.OrdinalIgnoreCase))
             ? "negotiation"
             : fallbackStage;
     }
@@ -508,8 +541,8 @@ public sealed class QuotationApprovalService(
         var state = await conversationStore.GetConversationStateAsync(targetNumber);
         var recentQuotes = await quotationStore.GetRecentQuotationsForCustomerAsync(targetNumber, limit: 8);
         var activeOpenQuotes = recentQuotes
-            .Where(q => string.Equals(q.Status, "sent", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(q.Status, "pending_approval", StringComparison.OrdinalIgnoreCase))
+            .Where(q => string.Equals(q.Status, "aprobado", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(q.Status, "pendiente", StringComparison.OrdinalIgnoreCase))
             .ToList();
 
         if (explicitQuote == null && activeOpenQuotes.Count >= 2)
@@ -523,8 +556,14 @@ public sealed class QuotationApprovalService(
 
         var targetQuote = explicitQuote ?? activeOpenQuotes.FirstOrDefault() ?? recentQuotes.FirstOrDefault();
 
-        var isExpiredQuote = targetQuote != null &&
-            string.Equals(targetQuote.Status, "expired", StringComparison.OrdinalIgnoreCase);
+        var isExpiredQuote = false;
+        if (targetQuote != null && string.Equals(targetQuote.Status, "anulado", StringComparison.OrdinalIgnoreCase))
+        {
+            var latestHist = await quotationStore.GetLatestStatusHistoryMapAsync([targetQuote.Id]);
+            isExpiredQuote = latestHist.TryGetValue(targetQuote.Id, out var hist) &&
+                             string.Equals(hist.ReasonCode, "expired", StringComparison.OrdinalIgnoreCase);
+        }
+
         if (isWon && isExpiredQuote && !confirmExpired)
         {
             var validUntilTxt = string.IsNullOrWhiteSpace(targetQuote!.ValidUntil) ? "su fecha límite" : targetQuote.ValidUntil;
@@ -542,9 +581,9 @@ public sealed class QuotationApprovalService(
         var outcomeStatus = isWon ? "won" : "lost";
         if (targetQuote != null &&
             (explicitQuote != null ||
-             string.Equals(targetQuote.Status, "pending_approval", StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(targetQuote.Status, "sent", StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(targetQuote.Status, "expired", StringComparison.OrdinalIgnoreCase)))
+             string.Equals(targetQuote.Status, "pendiente", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(targetQuote.Status, "aprobado", StringComparison.OrdinalIgnoreCase) ||
+             isExpiredQuote))
         {
             await quotationStore.UpdateQuotationOutcomeAsync(
                 targetQuote.Id,
@@ -600,15 +639,36 @@ public sealed class QuotationApprovalService(
         if (!string.IsNullOrWhiteSpace(req.ParentQuoteNumber))
         {
             var parent = await quotationStore.GetQuotationByNumberAsync(req.ParentQuoteNumber);
-            if (parent != null)
+            if (parent == null)
             {
-                parentQuoteId = parent.Id;
-                version = Math.Max(version, parent.Version + 1);
+                throw new InvalidOperationException($"No existe la proforma padre '{req.ParentQuoteNumber}'.");
             }
+            if (!string.Equals(parent.Status, "aprobado", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Solo se pueden generar nuevas versiones desde una proforma en estado 'aprobado'. La proforma #{parent.QuoteNumber} está en estado '{parent.Status}'.");
+            }
+            parentQuoteId = parent.Id;
+            version = Math.Max(version, parent.Version + 1);
         }
+
+        var effectiveStatus = string.Equals(req.Status, "aprobado", StringComparison.OrdinalIgnoreCase)
+            ? "aprobado"
+            : (string.Equals(req.Status, "anulado", StringComparison.OrdinalIgnoreCase) ? "anulado" : "pendiente");
+        var isSystemPending = string.Equals(req.Origin, "sistema", StringComparison.OrdinalIgnoreCase) &&
+                              effectiveStatus == "pendiente";
+        var effectiveAdvisor = isSystemPending
+            ? null
+            : (string.IsNullOrWhiteSpace(req.AdvisorName) ? null : req.AdvisorName.Trim());
+        var effectiveActorType = isSystemPending ? "ia" : DatabaseService.NormalizeActorType(req.ActorType);
+        var effectiveActorName = isSystemPending
+            ? "AgentePower IA"
+            : (!string.IsNullOrWhiteSpace(effectiveAdvisor) ? effectiveAdvisor : "Asesor comercial");
 
         var effectiveReq = req with
         {
+            Status = effectiveStatus,
+            AdvisorName = effectiveAdvisor,
+            ActorType = effectiveActorType,
             ValidityDays = validityDays,
             Version = version
         };
@@ -619,7 +679,7 @@ public sealed class QuotationApprovalService(
         var (qid, quoteNumber) = await quotationStore.CreateQuotationRecordAsync(
             customerNumber: effectiveReq.CustomerNumber,
             customerName: effectiveReq.CustomerName,
-            status: effectiveReq.Status,
+            status: effectiveStatus,
             itemsJson: itemsJson,
             subtotal: totals.GrossSubtotal,
             discount: totals.Discount,
@@ -627,7 +687,7 @@ public sealed class QuotationApprovalService(
             totalAmount: totals.Total,
             paymentTerms: effectiveReq.PaymentTerms,
             deliveryNote: effectiveReq.DeliveryNote,
-            advisorName: effectiveReq.AdvisorName,
+            advisorName: effectiveAdvisor,
             clientRuc: effectiveReq.ClientRuc,
             clientCity: effectiveReq.ClientCity,
             clientAddress: effectiveReq.ClientAddress,
@@ -635,7 +695,9 @@ public sealed class QuotationApprovalService(
             parentQuoteId: parentQuoteId,
             version: version,
             origin: effectiveReq.Origin,
-            ivaRate: (double)totals.IvaRate
+            ivaRate: (double)totals.IvaRate,
+            actorType: effectiveActorType,
+            actorName: effectiveActorName
         );
 
         var (pdfBytes, filePath, fileName) = proformaService.GeneratePdf(effectiveReq, quoteNumber, totals);

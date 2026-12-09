@@ -12,7 +12,7 @@ public sealed class BotResumeService(
         string customerNumber,
         bool forceFollowup = false)
     {
-        await conversationStore.SetConversationStateAsync(customerNumber, botActive: true, priority: "normal");
+        await conversationStore.SetConversationStateAsync(customerNumber, botActive: true, priority: "normal", handoffReason: null);
 
         var (action, replyText) = await aiAgent.GenerateResumeReplyAsync(customerNumber, forceFollowup);
         if (string.IsNullOrWhiteSpace(replyText))
