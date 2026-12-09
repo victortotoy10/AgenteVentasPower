@@ -1,221 +1,197 @@
 # Informe Técnico, Funcional y de Diseño UI/UX: Módulo de Gestión de Proformas (`/proformas`)
 
-**Sistema:** Power ElectriMK CRM (`Next.js 16` + `SQLite`) integrado con `AgentePower` (`.NET 8` + `QuestPDF` + `Google Gemini` + `Meta WhatsApp Cloud API`)  
-**Fecha de actualización:** 2026-12-03  
-**Ruta principal:** `/proformas` (con redirección permanente desde `/catalog` → `/proformas`)
+**Sistema:** Power ElectriMK CRM (`Next.js 16.4.6` + `React 19` + `Tailwind CSS v4` + `SQLite WAL`) integrado con `AgentePower` (`.NET 8` + `QuestPDF` + `Google Gemini` + `Meta WhatsApp Cloud API`)  
+**Fecha de actualización:** 2026-12-08  
+**Rutas principales:** `/proformas`, `/proformas/nueva`, `/proformas/[quoteNumber]` (con redirección permanente `/catalog` -> `/proformas`)
 
 ---
 
 ## 1. Resumen Ejecutivo y Propósito del Módulo
 
-El módulo **`/proformas`** reemplaza la antigua página estática de catálogo (`/catalog`) y centraliza todo el ciclo comercial de cotización de **Power ElectriMK S.A.S.** en un único espacio de trabajo operativo.
+El módulo **`/proformas`** reemplaza la antigua página estática de catálogo (`/catalog`) y centraliza todo el ciclo comercial de cotización de **Power ElectriMK S.A.S.** Su interfaz evolucionó desde el primer modal editor hacia una **arquitectura multipágina SSR + vista agrupada por cliente + drawer de historial de versiones**, ofreciendo mayor amplitud visual para tablas multi-ítem, trazabilidad entre versiones y continuidad directa desde `/proformas` y desde la Bandeja WhatsApp (`/`).
 
-Su propósito es unificar en un solo flujo visual y auditable los dos orígenes de proformas del negocio:
+Su propósito unifica en un solo flujo los dos orígenes de proformas del negocio:
+1. **Proformas generadas por el Sistema (`Origin = 'sistema'`):** Borradores creados en tiempo real por el Agente IA (`GeminiAiAgentService` + `QuotationApprovalService`) desde conversaciones de WhatsApp, tanto con productos del catálogo (`42,087` SKUs) como con ítems fuera de catálogo o pendientes de precio (`$0.00`).
+2. **Proformas creadas o versionadas manualmente por el Asesor (`Origin = 'asesor'`):** Cotizaciones nuevas desde `/proformas/nueva`, borradores manuales guardados antes de emitir y nuevas versiones editables (`/proformas/nueva?from=...`) generadas a partir de proformas previas enviadas, vencidas o cerradas.
 
-1. **Proformas generadas automáticamente por el Sistema (`Origin = 'sistema'`):** Borradores creados en tiempo real por el Agente IA (`GeminiAiAgentService` + `QuotationApprovalService`) a partir de conversaciones de WhatsApp, tanto con productos del catálogo como con ítems solicitados fuera de catálogo o pendientes de precio.
-2. **Proformas creadas o versionadas manualmente por el Asesor (`Origin = 'asesor'`):** Cotizaciones nuevas construidas desde cero en el CRM, borradores manuales guardados antes de emitir y nuevas versiones editables generadas a partir de proformas previas enviadas o vencidas.
+### Inventario Real de Archivos del Módulo (`4,438+` líneas)
 
-### Inventario de Archivos del Módulo
-
-| Capa | Archivo | Responsabilidad principal |
-|---|---|---|
-| **Ruta App Router** | `CRM/src/app/proformas/page.tsx` | Punto de entrada de la vista `/proformas` (renderiza `ProformasWorkspace`). |
-| **Redirección Legado** | `CRM/src/app/catalog/page.tsx` | Redirige `redirect('/proformas')` para preservar marcadores y enlaces previos. |
-| **Workspace UI** | `CRM/src/components/proformas/ProformasWorkspace.tsx` | Cabecera, CTA **`Crear Proforma`**, 4 KPIs clicables, filtros de origen/estado/búsqueda, grilla 3×3 y paginación. |
-| **Editor Modal UI** | `CRM/src/components/proformas/ProformaEditorModal.tsx` | Creación, visualización, edición de líneas/datos fiscales, cálculo en vivo, alerta 24h, PDF y emisión WhatsApp. |
-| **Buscador Catálogo UI** | `CRM/src/components/proformas/CatalogProductSearchModal.tsx` | Buscador **Opción C** sobre los `42,087` SKUs con multiselección, `AbortController` y alta de ítem libre. |
-| **API Proformas CRM** | `CRM/src/app/api/proforma/route.ts` | `GET` paginado/KPIs, `PATCH` de borradores + sincronización PDF, `POST` (`draft`, `pdf`→`render`, `send`→`enviar`). |
-| **API Aprobación CRM** | `CRM/src/app/api/proforma/[quoteNumber]/route.ts` | Proxy `POST` de aprobación (`/aprobar`) y rechazo (`/rechazar`) hacia `AgentePower`. |
-| **API Catálogo CRM** | `CRM/src/app/api/products/route.ts` | Búsqueda híbrida (`Products_FTS` + `Code COLLATE NOCASE`), `priceMode` y caché de facetas (`TTL 10 min`). |
-| **Persistencia SQLite** | `CRM/src/lib/db.ts` · `AgentePower/DatabaseService.cs` | Esquema compartido `Quotations`, `ProductsCatalog`, `Products_FTS`, `Contacts`, índices y modo `WAL`. |
-| **Motor Proformas .NET** | `AgentePower/Services/QuotationApprovalService.cs` | Parsing flexible IA, anti-duplicado in-place (`UpdatePendingDraftAsync`), aprobaciones, cierres y bloqueo `$0.00`. |
-| **Motor PDF .NET** | `AgentePower/ProformaPdfService.cs` | Cálculo financiero determinista en C# y generación A4 corporativa con `QuestPDF`. |
-| **Endpoints HTTP .NET** | `AgentePower/Program.cs` | `/api/proforma/render`, `/api/proforma/enviar`, `/aprobar`, `/rechazar`, descarga PDF y validación ventana 24h. |
+| Capa | Archivo | Líneas | Responsabilidad principal |
+|---|---|---|---|
+| **Lista App Router** | `CRM/src/app/proformas/page.tsx` | `5` | Punto de entrada `/proformas` (renderiza `ProformasWorkspace`). |
+| **Alta / Versión SSR** | `CRM/src/app/proformas/nueva/page.tsx` | `47` | Server Component dinámico (`?from=` carga proforma padre en modo `new_version`, contactos recientes y ventana 24h). |
+| **Detalle / Edición SSR** | `CRM/src/app/proformas/[quoteNumber]/page.tsx` | `60` | Server Component dinámico que resuelve `QuoteNumber` o `Id`, padre, ventana 24h y pantalla 404 controlada si no existe. |
+| **Redirección Legado** | `CRM/src/app/catalog/page.tsx` | `5` | Redirige `redirect('/proformas')` preservando enlaces antiguos. |
+| **Workspace Agrupado UI** | `CRM/src/components/proformas/ProformasWorkspace.tsx` | `669` | Cabecera, CTA `Crear Proforma`, 4 KPIs clicables, filtros combinados, grilla 3×3 agrupada por cliente (`PAGE_SIZE = 9`) y paginación. |
+| **Editor Dedicado UI** | `CRM/src/components/proformas/ProformaEditorPage.tsx` | `1,667` | Vista completa 12 cols (`8+4` sticky) para creación, edición, rechazo, descarga PDF, copia WhatsApp y emisión/aprobación. |
+| **Drawer Historial UI** | `CRM/src/components/proformas/ClientQuotationsDrawer.tsx` | `628` | Panel lateral con todas las versiones del cliente (`Activas` / `Históricas`), línea temporal, ventana 24h y acciones rápidas. |
+| **Buscador Opción C UI** | `CRM/src/components/proformas/CatalogProductSearchModal.tsx` | `438` | Buscador FTS5 sobre los `42,087` SKUs (`14,841` con PVP y `27,246` sin PVP), multiselección e ítem libre `$0.00`. |
+| **Helpers UI Proformas** | `CRM/src/lib/proforma-ui.ts` | `183` | `STATUS_BADGE_MAP`, `parseProformaItems`, `countUnpricedItems`, `downloadProformaPdf`, `buildWhatsAppQuoteSummary`, `formatClientMetaLine`. |
+| **Helpers SSR Proformas** | `CRM/src/lib/proforma-server.ts` | `151` | Consultas servidor (`getQuotationByNumberOrId`, `getParentQuoteSummary`, `getCustomerWindow24h`, `getRecentContactsForEditor`). |
+| **Estados de Producto** | `CRM/src/lib/product-status.ts` | `111` | `isDiscontinuedProductStatus` consumido en `CatalogProductSearchModal` (fuente única de verdad). |
+| **API Proformas CRM** | `CRM/src/app/api/proforma/route.ts` | `820` | `GET` agrupado por cliente / por `customerNumber`, `PATCH` de borradores + `/render`, `POST` (`draft`, `pdf`, `send`). |
+| **API Aprobación CRM** | `CRM/src/app/api/proforma/[quoteNumber]/route.ts` | `99` | Proxy RBAC (`advisor`, `sales_manager`) para aprobar (`/aprobar`) o rechazar (`/rechazar`) en `AgentePower`. |
+| **Motor .NET 8** | `AgentePower/Services/QuotationApprovalService.cs` · `ProformaPdfService.cs` · `Program.cs` | — | Parsing IA, anti-duplicado in-place, cálculo financiero determinista, PDF A4 (`QuestPDF`) y envío Meta API. |
 
 ---
 
-## 2. Arquitectura General y Flujo de Datos End-to-End
+## 2. Arquitectura General, Rutas SSR, RBAC y Flujo End-to-End
 
-El CRM (`Next.js`) y el motor conversacional (`AgentePower`) operan como servicios independientes que comparten una única base de datos **SQLite en modo `WAL`** (`agente_ventas.db`, `busy_timeout = 5000 ms`) y se comunican por HTTP interno (`127.0.0.1:5252`) autenticado mediante `X-Api-Key`.
+El CRM (`Next.js`) y el motor conversacional (`AgentePower`) operan como servicios independientes sobre una base **SQLite en modo `WAL`** (`agente_ventas.db`, `busy_timeout = 5000 ms`) y se comunican por HTTP interno (`127.0.0.1:5252`) autenticado con `X-Api-Key`.
 
 ```mermaid
 flowchart LR
-    WA["Cliente WhatsApp"] <--> META["Meta Cloud API v20.0"]
+    WA["Cliente WhatsApp"] <--> META["Meta Cloud API"]
     META <--> AG["AgentePower (.NET 8 :5252)"]
-    AG --> GEM["GeminiAiAgentService (RAG + Marcador [[PROFORMA_BORRADOR]])"]
-    GEM --> QAS["QuotationApprovalService"]
-    QAS --> PDF["ProformaPdfService (QuestPDF A4)"]
+    AG --> QAS["QuotationApprovalService + ProformaPdfService"]
     QAS <--> DB[("SQLite Compartido agente_ventas.db (WAL)")]
-    CRM["Power ElectriMK CRM (Next.js 16 :3000) /proformas"] <--> DB
-    CRM -- "POST render / enviar / aprobar / rechazar (X-Api-Key)" --> AG
+    SSR["Next.js SSR (/proformas/nueva y /[quoteNumber]) + proforma-server.ts"] <--> DB
+    WS["ProformasWorkspace (/proformas) + ClientQuotationsDrawer"] <--> DB
+    ED["ProformaEditorPage (8+4 cols)"] -- "POST render / enviar / aprobar / rechazar" --> AG
 ```
 
 ### Principios Arquitectónicos Clave
-1. **Separación de cálculo y generación documental:** Aunque el frontend calcula vistas previas instantáneas para retroalimentación inmediata en React, **todo cálculo financiero oficial persistido al emitir o generar PDF se ejecuta de forma determinista en C#** (`ProformaPdfService.CalculateTotals`).
-2. **Renderizado sin efectos secundarios (`/api/proforma/render`):** Descargar un **PDF** o guardar cambios en un borrador (`PATCH`) regenera los bytes/archivo PDF usando `/api/proforma/render`, garantizando **cero inserciones fantasma o duplicadas** en la tabla `Quotations`.
-3. **Resiliencia ante cierre de ventana de WhatsApp (24h):** Meta Cloud API acepta documentos libres con `HTTP 200 OK` pero los descarta asíncronamente (`131047`) si el cliente lleva `>= 24h` sin responder. Por ello, `AgentePower` evalúa la antigüedad del último mensaje entrante (`GetLastCustomerMessageAtAsync`), registra los webhooks `statuses: failed` en log y devuelve `windowOpen` + `warning` explícitos al modal del CRM.
+
+1. **Aislamiento RBAC estricto:** Tanto `GET/PATCH/POST /api/proforma` como `POST /api/proforma/[quoteNumber]` exigen `requireRoleSession(request, ['advisor', 'sales_manager'])`; el rol `admin` queda aislado con **HTTP `403`** en todos los flujos comerciales.
+2. **Carga inicial SSR en el editor (`force-dynamic`):** `/proformas/nueva` y `/proformas/[quoteNumber]` resuelven la cotización, el padre, la ventana Meta 24h y los contactos recientes directamente en servidor (`src/lib/proforma-server.ts`) antes de hidratar `ProformaEditorPage`, evitando pantallas de carga intermedias.
+3. **Separación de cálculo y generación documental:** El frontend recalcula totales en vivo para feedback instantáneo, pero **todo cálculo oficial persistido al emitir o generar PDF se ejecuta de forma determinista en C#** (`ProformaPdfService.CalculateTotals`).
+4. **Renderizado sin efectos secundarios (`/api/proforma/render`):** Pulsar `PDF` o guardar un borrador (`PATCH`) regenera el binario/archivo PDF sin crear filas duplicadas en `Quotations`.
+5. **Resiliencia ante ventana WhatsApp de 24h cerrada:** `AgentePower` evalúa la antigüedad del último mensaje entrante del cliente; si supera `24 horas` (`windowOpen === false`), `ProformaEditorPage` advierte proactivamente antes de enviar y muestra `postEmitBanner` tras emitir con acceso directo a **`Descargar PDF`** y **`Copiar texto WA`**.
 
 ---
 
-## 3. Modelo de Datos, Categorías y Lógica de Negocio
+## 3. Modelo de Datos, Agrupación por Cliente y Lógica de Negocio
 
-### 3.1 Estructura de la tabla `Quotations` y de `ItemsJson`
+### 3.1 Estructura de `Quotations` e `ItemsJson`
 
 | Columna | Tipo | Descripción funcional |
 |---|---|---|
 | `Id` | `INTEGER PK` | Identificador autoincremental. |
-| `QuoteNumber` | `TEXT` | Número correlativo `YYYYMM000001` (año+mes Ecuador `UTC-5` + secuencia de 6 dígitos). |
+| `QuoteNumber` | `TEXT` | Número correlativo `YYYYMM000001` (año+mes Ecuador `UTC-5` + secuencia 6 dígitos). |
 | `CustomerNumber` | `TEXT` | Teléfono WhatsApp normalizado (`593...`) o `'N/A'` en borradores locales sin contacto. |
 | `CustomerName` | `TEXT` | Nombre o razón social del cliente. |
-| `Status` | `TEXT` | Estado en el ciclo de vida (`draft`, `pending_approval`, `sent`, `rejected`, `expired`, `superseded`, `won`, `lost`). |
+| `Status` | `TEXT` | `draft`, `pending_approval`, `sent`, `approved`, `rejected`, `expired`, `superseded`, `won`, `lost`. |
 | `Origin` | `TEXT` | Categoría estricta de origen: **`'sistema'`** o **`'asesor'`**. |
-| `Version` | `INTEGER` | Número de versión de la cotización (`1`, `2`, `3`...). |
-| `ParentQuoteId` | `INTEGER` | FK lógica al `Id` de la proforma anterior cuando se emite una nueva versión. |
-| `ItemsJson` | `TEXT (JSON)` | Arreglo serializado de líneas cotizadas. |
-| `Subtotal` | `REAL` | Subtotal bruto (suma de `quantity * unitPrice` antes de descuento). |
-| `Discount` | `REAL` | Valor monetario total descontado en USD. |
-| `IvaAmount` | `REAL` | IVA calculado (`15%` sobre `(Subtotal - Discount)` si `includeIva = true`). |
-| `TotalAmount` | `REAL` | Monto final de la proforma en USD. |
-| `ClientRuc` / `ClientCity` / `ClientAddress` | `TEXT` | Datos fiscales y de envío (`'N/A'` / `'GUAYAQUIL'` por defecto si aún están pendientes). |
-| `PaymentTerms` / `DeliveryNote` / `AdvisorName` | `TEXT` | Condiciones comerciales y firma en el PDF. |
-| `ValidityDays` / `ValidUntil` | `INTEGER / DATETIME` | Días de vigencia (`1..90`, por defecto `7`) y fecha/hora límite UTC. |
-| `PdfPath` | `TEXT` | Ruta relativa del archivo generado (`proformas/Cotizacion_{QuoteNumber}.pdf`). |
-| `ClosedAt` / `LostReason` | `DATETIME / TEXT` | Marca temporal de cierre/expiración y motivo de pérdida/rechazo. |
+| `Version` | `INTEGER` | Versión correlativa (`1`, `2`, `3`...). |
+| `ParentQuoteId` | `INTEGER` | FK lógica al `Id` de la proforma padre cuando se emite una nueva versión. |
+| `ItemsJson` | `TEXT (JSON)` | Arreglo de líneas (`productId`, `code`, `name`, `brand`, `unit`, `unitPrice`, `quantity`, `subtotal`). |
+| `Subtotal` / `Discount` / `IvaAmount` / `TotalAmount` | `REAL` | Totales en USD (IVA por defecto `15%`). |
+| `ClientRuc` / `ClientCity` / `ClientAddress` | `TEXT` | Datos fiscales (`'N/A'` / `'GUAYAQUIL'` si aún pendientes). |
+| `PaymentTerms` / `DeliveryNote` / `AdvisorName` | `TEXT` | Condiciones comerciales y firma PDF. |
+| `ValidityDays` / `ValidUntil` | `INTEGER / DATETIME` | Vigencia (`1..90` días, `7` por defecto) y fecha límite UTC. |
+| `PdfPath` / `ClosedAt` / `LostReason` | `TEXT / DATETIME` | Ruta relativa del PDF (`proformas/Cotizacion_{QuoteNumber}.pdf`), cierre y motivo de pérdida. |
 
-**Estructura de cada objeto dentro de `ItemsJson`:**
-```json
-{
-  "productId": 1024,
-  "code": "FDA-015",
-  "name": "FUNDA SELLADA 2 USA",
-  "brand": "Power ElectriMK",
-  "unit": "Mts.",
-  "unitPrice": 13.7,
-  "quantity": 20,
-  "subtotal": 274.0
-}
-```
+### 3.2 Regla de Agrupación por Cliente (`ClientQuotationGroup`)
 
-### 3.2 Regla Estricta de Categorías: `Sistema` vs. `Asesor`
+Para evitar que clientes con múltiples borradores o versiones saturen la grilla principal, `GET /api/proforma` agrupa por defecto las proformas por `CustomerNumber` (en orden de relevancia/actividad):
+- Cada tarjeta representa **`1 cliente`** (`ClientQuotationGroup`), exponiendo su **`primaryQuote`** (la versión prioritaria activa), `versionsCount` y el resumen de versiones secundarias (`+1 borrador`, `+1 vigente`, etc.).
+- Cuando `GET /api/proforma` recibe `customerNumber=...`, devuelve el listado plano de todas las versiones de ese cliente para alimentar **`ClientQuotationsDrawer`**.
 
-Para evitar reclasificaciones ambiguas al aprobar o cambiar estados, el origen se determina **exclusivamente** por el campo `Origin`:
+### 3.3 Regla Estricta `Sistema` vs. `Asesor` y Máquina de Estados
 
-- **`Sistema` (`Origin = 'sistema'`):** Asignado únicamente cuando `QuotationApprovalService.TryCreatePendingDraftAsync` crea una proforma automáticamente desde la conversación de WhatsApp con el cliente. Aunque el asesor posteriormente la edite (`PATCH`), complete precios en `$0.00` o la apruebe y envíe, **conserva su categoría `Sistema`**.
-- **`Asesor` (`Origin = 'asesor'`):** Asignado únicamente cuando el asesor pulsa **`Crear Proforma`** (`POST action: 'draft'` o `'send'`) o emite una **`Nueva versión editable`** desde una proforma existente (incluso si la proforma padre fue generada originalmente por el `Sistema`).
-
-### 3.3 Máquina de Estados y Versionamiento
+- **`Sistema` (`Origin = 'sistema'`):** Proformas creadas automáticamente por el Bot IA desde WhatsApp. Aunque el asesor las edite o complete precios en `$0.00` y las apruebe, **conservan su origen `Sistema`**.
+- **`Asesor` (`Origin = 'asesor'`):** Proformas creadas manualmente en `/proformas/nueva` o versionadas con **`Nueva versión editable`** (`/proformas/nueva?from=...`), incluso si la proforma padre fue generada originalmente por `Sistema`.
 
 ```mermaid
 stateDiagram-v2
     [*] --> pending_approval : "Bot IA genera borrador (Origin=sistema)"
     [*] --> draft : "Asesor guarda borrador (Origin=asesor)"
-    [*] --> sent : "Asesor crea y envia por WhatsApp (Origin=asesor)"
+    [*] --> sent : "Asesor emite directo por WhatsApp (Origin=asesor)"
 
     pending_approval --> pending_approval : "Enriquecimiento IA in-place (<3h) o PATCH CRM"
-    pending_approval --> sent : "Aprobar (CRM o /aprobar si todos UnitPrice > 0)"
-    pending_approval --> rejected : "Rechazar (CRM o /rechazar)"
+    pending_approval --> sent : "Guardar, Aprobar y Enviar (todos UnitPrice > 0)"
+    pending_approval --> rejected : "Rechazar proforma (menu Mas acciones)"
     pending_approval --> expired : "ValidUntil < ahora"
 
-    draft --> draft : "Editar y Guardar cambios (PATCH)"
-    draft --> sent : "Enviar por WhatsApp (nueva version v+1)"
+    draft --> draft : "Guardar cambios (PATCH)"
+    draft --> sent : "Enviar Proforma por WhatsApp"
     draft --> expired : "ValidUntil < ahora"
 
-    sent --> superseded : "Se emite Nueva Version por WhatsApp (v+1)"
+    sent --> superseded : "Nueva version emitida (v+1)"
     sent --> expired : "ValidUntil < ahora"
-    sent --> won : "Cierre Venta Ganada (/ganada o Pipeline)"
-    sent --> lost : "Cierre Perdida (/perdida o Pipeline)"
+    sent --> won : "Cierre Venta Ganada (/ganada o Inspector)"
+    sent --> lost : "Cierre Perdida (/perdida o Inspector)"
 
-    expired --> superseded : "Se emite Nueva Version por WhatsApp (v+1)"
-    expired --> won : "Cierre con confirmacion explicita (/ganada confirmar)"
+    expired --> superseded : "Nueva version emitida (v+1)"
+    expired --> won : "Cierre con confirmacion"
     expired --> lost : "Cierre Perdida"
 ```
 
-#### Reglas de Mutabilidad y Control de Versiones
-- **Editables directamente (`isEditable = true`):** Únicamente proformas en estado **`draft`** o **`pending_approval`** (además de proformas nuevas y modo `newVersionMode`). `PATCH /api/proforma` rechaza con HTTP `400` cualquier edición directa sobre proformas ya enviadas (`sent`), vencidas (`expired`) o cerradas (`won`, `lost`, `rejected`, `superseded`).
-- **Inmutabilidad histórica + Nueva Versión:** Cuando una proforma está en `sent`, `expired`, `won`, `lost`, `rejected` o `superseded`, el editor se abre en **solo lectura** y habilita en cabecera el botón **`Nueva versión editable`**:
-  - Activa `newVersionMode = true`, fija `parentQuoteNumber = quotation.QuoteNumber`, desbloquea todos los campos y cambia el CTA final a **`Emitir Nueva Versión por WhatsApp`**.
-  - Al emitirse, `CreateQuotationRecordAsync` calcula `version = parent.Version + 1`, enlaza `ParentQuoteId = parent.Id` con `Origin = 'asesor'`, y dentro de la misma transacción marca a la proforma padre como **`superseded`**.
-- **Vencimiento automático e impacto en `DealValue`:** Cada `GET /api/proforma` ejecuta `expireOverdueAndRefreshDealValues()` y recalcula `Contacts.DealValue` sumando exclusivamente proformas activas vigentes (`pending_approval` y `sent` no vencidas) en contactos que no estén cerrados (`Stage NOT IN ('won', 'lost')`).
+#### Mutabilidad, Vencimiento e Impacto en `DealValue`
+- **Editables directamente (`isEditable`):** Solo `draft`, `pending_approval`, modo `create` y `new_version`. Proformas `sent`, `expired`, `won`, `lost`, `rejected` o `superseded` se abren en **solo lectura** en `/proformas/[quoteNumber]` con CTA primario **`Nueva versión editable`**.
+- **Vencimiento automático:** Cada consulta `GET /api/proforma` ejecuta `expireOverdueAndRefreshDealValues()`, transicionando proformas vencidas a `expired` y recalculando `Contacts.DealValue` sumando proformas activas vigentes en contactos abiertos.
 
-### 3.4 Lógica de Generación Automática Ágil (IA) y Anti-Duplicado
+### 3.4 Lógica Financiera Determinista e Anti-Duplicado IA
 
-1. **Requisitos mínimos reducidos:** El bot emite `[[PROFORMA_BORRADOR: ...]]` tan pronto el cliente identifica al menos **1 producto** (exista o no en catálogo) y manifiesta intención de cotizar/proformar o indica cantidad/datos. Los datos fiscales faltantes se marcan internamente como `POR DEFINIR` / `N/A` / `GUAYAQUIL`.
-2. **Resolución de ítems:**
-   - **Existe en catálogo (`GetProductByCodeAsync`):** Toma código, nombre, unidad comercial real (`Mts.` para cables/fundas por metro), marca y precio (`>= 0`). Si el producto está marcado como descontinuado y posee `SubstituteCode`, resuelve automáticamente al sustituto oficial.
-   - **No existe en catálogo:** Acepta el formato `CODIGO_O_SC~Descripción limpia~Unidad=Cantidad` (o texto libre), infiere código corto si aplica (si no, `'S/C'`), normaliza la unidad (`Mts.`, `Rollo`, `Caja`, `Unid.`), infiere marca conocida si figura en el nombre (`Schneider`, `Omron`, `ABB`, `Sylvania`, etc.; si no `'Por definir'`) y asigna `UnitPrice = 0.0`.
-3. **Actualización in-place sin duplicados (`< 3 horas`):** Antes de insertar una nueva fila en `Quotations`, `TryCreatePendingDraftAsync` busca si el cliente tiene una proforma abierta con `Status = 'pending_approval'`, `Origin = 'sistema'` y `CreatedAt` dentro de las últimas `3 horas`.
-   - Si existe, combina los datos fiscales reales nuevos sin sobrescribir datos previos con placeholders (`POR DEFINIR`), actualiza `ItemsJson` y totales vía `UpdatePendingDraftAsync`, regenera el PDF y notifica la actualización manteniendo **una única tarjeta y un único número de proforma**.
-4. **Bloqueo de seguridad ante precios pendientes (`$0.00`):**
-   - Si la proforma contiene al menos un ítem con `UnitPrice <= 0.0`:
-     - En el **PDF borrador**, las columnas de Precio y Subtotal imprimen **`Por definir`**.
-     - El **asesor es alertado** en WhatsApp con enlace directo a `/proformas`.
-     - Tanto el comando **`/aprobar`** como los botones **`Guardar, Aprobar y Enviar`** / **`Enviar Proforma por WhatsApp`** en el CRM bloquean el envío al cliente hasta que el asesor complete todos los precios unitarios mayores a `$0.00`.
-
-### 3.5 Lógica Financiera Determinista
-
-Para cada línea $i$:
-$$\text{subtotal}_i = \text{round}(\max(0.01, q_i) \times \max(0, p_i),\ 2)$$
-
-Totales de la proforma:
-- **Subtotal bruto:** $S_{\text{bruto}} = \sum \text{subtotal}_i$
-- **Descuento:** $D = \text{round}\left(S_{\text{bruto}} \times \frac{\text{clamp}(d\%, 0, 100)}{100},\ 2\right)$
-  *(Nota: el input del editor CRM sugiere rango `0–50%` en pasos de `0.5%`; por comandos de WhatsApp el tope de gobernanza es `20%` para asesores y `50%` para supervisores).*
-- **Base imponible:** $B = \max(0,\ S_{\text{bruto}} - D)$
-- **IVA 15%:** $\text{IVA} = \text{includeIva} ? \text{round}(B \times 0.15,\ 2) : 0$ *(por defecto activo en borradores nuevos e incluso cuando el subtotal inicial es `$0.00`)*
-- **Total:** $T = \text{round}(B + \text{IVA},\ 2)$
+- **Cálculo de líneas:** $\text{subtotal}_i = \text{round}(\max(0.01, q_i) \times \max(0, p_i),\ 2)$, con $S_{\text{bruto}} = \sum \text{subtotal}_i$.
+- **Descuento e IVA:** $D = \text{round}(S_{\text{bruto}} \times \frac{\text{clamp}(d\%, 0, 100)}{100},\ 2)$, base $B = \max(0, S_{\text{bruto}} - D)$, $\text{IVA} = \text{includeIva} ? \text{round}(B \times 0.15,\ 2) : 0$, $T = \text{round}(B + \text{IVA},\ 2)$.
+- **Enriquecimiento in-place (`< 3h`):** Si el cliente tiene una proforma abierta `pending_approval` + `Origin = 'sistema'` creada hace menos de `3 horas`, `AgentePower` la actualiza *in-place* sin sobrescribir datos fiscales válidos ni duplicar tarjetas.
+- **Bloqueo `$0.00`:** Cualquier línea con `UnitPrice <= 0` imprime `Por definir` en PDF borrador y **bloquea** el envío/aprobación por WhatsApp tanto en UI como en `.NET 8`.
 
 ---
 
-## 4. Contratos de API y Motor de Búsqueda
+## 4. Contratos de API y Flujos Secuenciales
 
 ### 4.1 Endpoints del Módulo `/proformas`
 
 | Endpoint | Método | Propósito | Reglas y salidas clave |
 |---|---|---|---|
-| `/api/proforma` | `GET` | Lista paginada (`9` cards/pág.) y métricas para KPIs | Ejecuta expiración automática; filtra por `origin` estricto (`sistema`/`asesor`), `status` y `search` (`QuoteNumber`, `CustomerName`, `CustomerNumber`, `ClientRuc`, `ItemsJson`); retorna `quotations`, `totalCount`, `totalPages` y `stats`. |
-| `/api/proforma` | `PATCH` | Guarda ediciones de un borrador (`draft` / `pending_approval`) | Valida al menos 1 ítem; recalcula totales y `ValidUntil`; actualiza SQLite y `DealValue`; invoca `POST /api/proforma/render` (*best-effort*) para mantener el PDF en disco sincronizado. |
-| `/api/proforma` | `POST` (`draft`) | Crea borrador manual desde el modal | Inserta en `Quotations` con `Status = 'draft'`, `Origin = 'asesor'`, versión incremental si hay `parentQuoteNumber`. |
-| `/api/proforma` | `POST` (`pdf`) | Descarga PDF sin insertar fila nueva | Reenvía a `AgentePower /api/proforma/render` pasando `quoteNumber` si existe; retorna binario `application/pdf` con `X-Quote-Number`. |
-| `/api/proforma` | `POST` (`send`) | Emite versión oficial por WhatsApp (`sent`) | Reenvía a `AgentePower /api/proforma/enviar`; registra en chat, pausa bot IA (`stage = 'negotiation'`), supera al padre (`superseded`) si aplica y devuelve `windowOpen`, `hoursSinceLastMessage` y `warning`. |
-| `/api/proforma/[quoteNumber]` | `POST` | Aprueba o rechaza un borrador IA (`pending_approval`) | Reenvía a `/aprobar` o `/rechazar` en `AgentePower`; en `approve` verifica precios `> $0.00`, envía PDF por Meta API y retorna también estado de ventana 24h. |
-| `/api/products` | `GET` | Buscador de catálogo eléctrico (`42,087` SKUs) | Híbrido `Code COLLATE NOCASE` + `Products_FTS` (`bm25`); filtro `priceMode = 'all' \| 'priced' \| 'unpriced'`; facetas (`brands`, `categories`, `pricedCount`, `unpricedCount`) cacheadas `10 min`. |
+| `/api/proforma` | `GET` | Grilla agrupada por cliente o historial individual | Ejecuta expiración automática; sin `customerNumber` devuelve `groups` (`ClientQuotationGroup[]`), `stats` (`total`, `clientsCount`, `sistemaCount`, `pendingCount`, `sentCount`, `wonCount`) y paginación (`PAGE_SIZE = 9`); con `customerNumber` devuelve todas las versiones de ese cliente + `windowOpen`. |
+| `/api/proforma` | `PATCH` | Guarda cambios de un borrador editable | Valida al menos 1 ítem; recalcula totales y `ValidUntil`; actualiza `DealValue` e invoca `/api/proforma/render` (*best-effort*) para mantener el PDF sincronizado. |
+| `/api/proforma` | `POST` (`draft`) | Crea borrador manual | Inserta con `Status = 'draft'`, `Origin = 'asesor'`, versión incremental si hay `parentQuoteNumber`. |
+| `/api/proforma` | `POST` (`pdf`) | Genera y descarga PDF sin duplicar fila | Proxy a `/api/proforma/render` enviando `quoteNumber` si existe; retorna `application/pdf` con cabecera `X-Quote-Number`. |
+| `/api/proforma` | `POST` (`send`) | Emite versión oficial por WhatsApp | Proxy a `/api/proforma/enviar`; marca al padre `superseded` si aplica, pausa bot IA (`stage = 'negotiation'`) y retorna `windowOpen`, `hoursSinceLastMessage` y `warning`. |
+| `/api/proforma/[quoteNumber]` | `POST` | Aprueba o rechaza borrador IA (`pending_approval`) | Proxy RBAC hacia `/aprobar` o `/rechazar` en `AgentePower`; valida precios `> $0.00` al aprobar y retorna `windowOpen` + `warning`. |
+| `/api/products` | `GET` | Buscador catálogo eléctrico (`42,087` SKUs) | Híbrido `Code COLLATE NOCASE` + `Products_FTS` (`bm25`); soporta `priceMode`, `brand`, `category`, `status`; facetas cacheadas `10 min`. |
 
 ### 4.2 Flujos Secuenciales Principales
 
-#### A) Flujo de Aprobación / Edición de Proforma Generada por el Sistema
+#### A) Flujo de Edición, Aprobación y Recuperación ante Ventana 24h (`ProformaEditorPage`)
 
 ```mermaid
 sequenceDiagram
     actor Asesor
-    participant UI as "ProformasWorkspace / Modal"
+    participant Card as "ProformasWorkspace (/proformas)"
+    participant Ed as "ProformaEditorPage (/proformas/[quoteNumber])"
     participant API as "CRM /api/proforma"
     participant NET as "AgentePower (.NET 8)"
-    participant META as "Meta WhatsApp API"
 
-    Asesor->>UI: "Clic en card Sistema (pending_approval)"
-    UI->>UI: "Muestra alerta si hay items en $0.00 ('Por cotizar') o ventana >24h"
-    Asesor->>UI: "Edita cantidades / precios o anade items del catalogo"
-    Asesor->>UI: "Clic en 'Guardar, Aprobar y Enviar'"
-    alt "Existe algun item con unitPrice <= 0"
-        UI-->>Asesor: "Bloquea envio y muestra error de precio pendiente"
-    else "Todos los precios > 0"
-        UI->>API: "PATCH /api/proforma (guarda items y recalcula totales)"
-        API->>NET: "POST /api/proforma/render (actualiza PDF en disco)"
-        UI->>API: "POST /api/proforma/{quoteNumber} (action: approve)"
-        API->>NET: "POST /api/proforma/{quoteNumber}/aprobar"
-        NET->>NET: "Transiciona atomica pending_approval -> sent y genera PDF final"
-        NET->>META: "Upload PDF + SendDocumentAsync al cliente"
-        NET-->>API: "Retorna dispatchStatus + windowOpen + warning"
-        API-->>UI: "Resultado final"
-        alt "windowOpen === false"
-            UI-->>Asesor: "Refresca cards, mantiene modal abierto y muestra aviso para reenvio manual"
-        else "windowOpen === true"
-            UI-->>Asesor: "Cierra modal y refresca cards en estado Vigente"
-        end
+    Asesor->>Card: "Clic en Cotizar / Revisar / Editar"
+    Card->>Ed: "Navega a /proformas/[quoteNumber] (SSR precargado)"
+    opt "Faltan precios ($0.00) o hay ventana 24h cerrada"
+        Ed-->>Asesor: "Muestra bloqueo explicito de envio y/o banner de ventana 24h"
+    end
+    Asesor->>Ed: "Añade productos (CatalogProductSearchModal) y edita cantidades/precios"
+    Asesor->>Ed: "Pulsa Guardar, Aprobar y Enviar"
+    Ed->>API: "PATCH /api/proforma + POST /api/proforma/[quoteNumber] (approve)"
+    API->>NET: "POST /aprobar -> PDF QuestPDF + Meta SendDocumentAsync"
+    NET-->>Ed: "Retorna windowOpen + warning"
+    alt "windowOpen === false"
+        Ed-->>Asesor: "Muestra postEmitBanner con Descargar PDF y Copiar texto WA"
+    else "windowOpen === true"
+        Ed-->>Asesor: "Banner exito y estado Vigente (solo lectura)"
     end
 ```
 
-#### B) Flujo de Búsqueda Híbrida FTS5 + B-Tree en `GET /api/products`
+#### B) Historial por Cliente (`ClientQuotationsDrawer`) y Nueva Versión
+
+```mermaid
+sequenceDiagram
+    actor Asesor
+    participant Grid as "ProformasWorkspace"
+    participant Drawer as "ClientQuotationsDrawer"
+    participant API as "GET /api/proforma?customerNumber=..."
+    participant NewPage as "/proformas/nueva?from=..."
+
+    Asesor->>Grid: "Clic en pill N versiones de la tarjeta cliente"
+    Grid->>Drawer: "Abre drawer lateral con versions del grupo"
+    Drawer->>API: "Carga hasta 50 versiones + windowOpen actualizado"
+    Asesor->>Drawer: "Filtra Todas / Activas / Historicas o pulsa Copiar WA / PDF"
+    Asesor->>Drawer: "Pulsa Nueva version o Nueva version editable desde vN"
+    Drawer->>NewPage: "Navega a /proformas/nueva?from=QuoteNumber (mode = new_version)"
+```
+
+#### C) Búsqueda Híbrida FTS5 + B-Tree en `CatalogProductSearchModal`
 
 ```mermaid
 flowchart TD
@@ -224,133 +200,117 @@ flowchart TD
     CACHE -- "Si" --> F_HIT["Usa brands, categories, pricedCount, unpricedCount en RAM"]
     CACHE -- "No" --> F_MISS["Consulta DISTINCT Brand/Family + conteos y guarda TTL 10 min"]
     API --> HAS_Q{"¿Hay termino de busqueda?"}
-    HAS_Q -- "No" --> BROWSE["Consulta directa indexada (idx_products_browse): Con PVP arriba -> Stock -> Nombre"]
+    HAS_Q -- "No" --> BROWSE["Consulta directa indexada (idx_products_browse): Con PVP -> Stock -> Nombre"]
     HAS_Q -- "Si" --> FTS_OK{"¿Existe Products_FTS?"}
-    FTS_OK -- "Si" --> CTE["CTE Union: B-Tree Code COLLATE NOCASE (prioridad 0/1) + Products_FTS MATCH bm25 (prioridad 2)"]
+    FTS_OK -- "Si" --> CTE["CTE Union: Code COLLATE NOCASE (prioridad 0/1) + Products_FTS MATCH bm25 (prioridad 2)"]
     CTE --> ORDER["Orden: Coincidencia exacta/prefijo Codigo -> Con PVP > $0 -> bm25 -> Stock DESC"]
     FTS_OK -- "No / Fallback" --> LIKE["Fallback LIKE %search% en Name/Code/Description/Brand"]
 ```
 
 ---
 
-## 5. Especificación Completa de UI/UX
+## 5. Especificación Completa de UI/UX por Vista y Componente
 
-### 5.1 Sistema de Diseño y Tokens Visuales
+### 5.1 Design System y Tokens Visuales (`src/lib/proforma-ui.ts`)
 
-- **Tipografía:**
-  - **UI / Prosa:** `Inter` (`--font-inter`, `font-sans antialiased`) con contraste alto (`text-slate-900` sobre `#FFFFFF` y `text-slate-600`/`text-slate-500` para metadatos).
-  - **Datos Técnicos / Financieros:** `JetBrains Mono` (`--font-jetbrains-mono`, `font-mono`) aplicado sistemáticamente a `#QuoteNumber`, códigos SKU (`FDA-015`, `LC1D09BD`), teléfonos, CI/RUC, paginadores, cantidades y montos en USD para lectura tabular alineada.
-- **Paleta Cromática y Semántica:**
-  - **Superficies:** Fondo principal `#FFFFFF`, superficie de trabajo secundaria `#F7F8FA` (fondo de grilla de tarjetas, bloques de ítems resumidos, secciones del modal), bordes estructurales `#E5E7EB` / `border-slate-200`.
-  - **CTA Primario de Conversión:** Azul corporativo **`bg-blue-700 hover:bg-blue-800 text-white`** (`focus-visible:ring-blue-700`), reservado exclusivamente para acciones de alto valor (`Crear Proforma`, `Listo` en buscador y alta de ítem libre) para generar saliencia visual inmediata frente a acciones secundarias (`bg-white border-slate-200`) y operativas (`bg-slate-900`).
-  - **Estados y Categorías (`Badge` en `Badge.tsx`):**
+- **Tipografía:** `Inter` (`font-sans antialiased`) para interfaz y `JetBrains Mono` (`font-mono tabular-nums`) obligatorio en `#QuoteNumber`, versión (`v1`), códigos SKU, teléfonos, RUC/Cédula, fechas, paginadores, cantidades y montos en USD.
+- **Paleta de superficies y CTAs:**
+  - Fondo principal `#FFFFFF`, superficie de contraste `#F7F8FA`, bordes `border-slate-200`.
+  - **CTA Primario único:** **`bg-blue-700 hover:bg-blue-800 text-white`** (`#1D4ED8`) en `Crear Proforma`, acciones urgentes de tarjeta (`Cotizar`, `Revisar`), `Enviar Proforma por WhatsApp` / `Guardar, Aprobar y Enviar`, `Nueva versión editable` y `Listo` en buscador.
+- **Tabla completa de `STATUS_BADGE_MAP`:**
 
-| Concepto | Variante | Clases Tailwind | Uso exacto en `/proformas` |
+| Estado (`QuotationStatus`) | Etiqueta UI | Variante `Badge` | Clases Tailwind |
 |---|---|---|---|
-| Origen `Sistema` | `ai` | `bg-purple-50 text-purple-800 border-purple-200` + icono `Bot` | Identifica proformas autogeneradas por el bot IA. |
-| Origen `Asesor` | `neutral` | `bg-slate-100 text-slate-700 border-slate-200` + icono `UserCheck` | Identifica proformas creadas o versionadas manualmente. |
-| `Por aprobar` (`pending_approval`) | `human` | `bg-amber-50 text-amber-800 border-amber-200` | Borrador esperando revisión/aprobación humana. |
-| `Vigente` (`sent`) | `info` | `bg-blue-50 text-blue-800 border-blue-200` | Proforma enviada activa dentro de su vigencia. |
-| `Aprobada` / `Venta Ganada` | `success` | `bg-emerald-50 text-emerald-800 border-emerald-200` | Proforma aprobada o negocio cerrado ganado. |
-| `Rechazada` / `Vencida` / `Perdida` | `danger` | `bg-rose-50 text-rose-800 border-rose-200` | Proformas descartadas, expiradas o cerradas perdidas. |
-| `Borrador` / `Reemplazada` | `neutral` | `bg-slate-100 text-slate-700 border-slate-200` | Borrador interno del asesor o versión histórica `superseded`. |
-| Ítem / Precio por cotizar | Custom | `bg-amber-100 text-amber-800` | Señala ítems sin precio (`$0.00`) en tarjetas, modal y buscador. |
+| `draft` | `Borrador` | `neutral` | `bg-slate-100 text-slate-700 border-slate-200` |
+| `pending_approval` | `Por aprobar` | `human` | `bg-amber-50 text-amber-800 border-amber-200` |
+| `sent` | `Vigente` | `info` | `bg-blue-50 text-blue-800 border-blue-200` |
+| `approved` | `Aprobada` | `success` | `bg-emerald-50 text-emerald-800 border-emerald-200` |
+| `won` | `Venta Ganada` | `success` | `bg-emerald-50 text-emerald-800 border-emerald-200` |
+| `rejected` | `Rechazada` | `danger` | `bg-rose-50 text-rose-800 border-rose-200` |
+| `expired` | `Vencida` | `danger` | `bg-rose-50 text-rose-800 border-rose-200` |
+| `lost` | `Perdida` | `danger` | `bg-rose-50 text-rose-800 border-rose-200` |
+| `superseded` | `Reemplazada` | `neutral` | `bg-slate-100 text-slate-700 border-slate-200` |
 
 ---
 
 ### 5.2 Anatomía UI/UX de `ProformasWorkspace` (`/proformas`)
 
-La vista utiliza layout flex de altura completa (`flex h-full flex-col overflow-hidden bg-white`) con cabecera fija, área central scrollable (`bg-[#F7F8FA]`) y pie de paginación fijo.
-
-1. **Cabecera Superior (Jerarquía Título + CTA Primario Único):**
-   - Izquierda: Título `Proformas Comerciales` (`text-lg font-semibold`) + descripción operativa concisa.
-   - Derecha: Botón primario **`Crear Proforma`** (`h-10`, `px-4`, `text-sm font-semibold`, `bg-blue-700`, `shadow-sm`, icono `FilePlus2`), separado de las métricas para cumplir la **Ley de Fitts** y priorizar la conversión.
-2. **Fila de 4 KPIs Clicables (Acceso Rápido a Filtros):**
-   - Grid `grid-cols-2 sm:grid-cols-4 gap-2`:
-     - **`Total Proformas`** (`origin=all`, `status=all`)
-     - **`Generadas por Sistema`** (`origin=sistema`, `status=all`, contador en `text-indigo-700`)
-     - **`Por aprobar (IA)`** (`origin=all`, `status=pending_approval`, contador en `text-amber-700`)
-     - **`Vigentes (enviadas)`** (`origin=all`, `status=sent`, contador en `text-blue-700`)
-   - Resalta el KPI activo con `border-blue-600 bg-blue-50/60`, reduciendo pasos para filtrar colas urgentes (**Ley de Hick**).
-3. **Barra de Filtros Combinados:**
-   - **Control Segmentado de Origen:** `Todas` · `Sistema` · `Asesor` (`role="group"`).
-   - **Selector de Estado:** `<select>` con las 9 opciones del ciclo de vida.
-   - **Buscador Global de Proformas:** Input `type="search"` (`sm:w-80`) con debounce de `280 ms` que busca simultáneamente por `#QuoteNumber`, nombre/empresa, teléfono, CI/RUC o ítems dentro de `ItemsJson`.
-4. **Grilla de Tarjetas 3×3 (`grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4`, 9 cards por página):**
-   - Cada tarjeta es un elemento `<button>` accesible completo con hover táctil (`hover:border-slate-400 focus-visible:ring-2`) estructurado en 4 bloques por **principio Gestalt de proximidad y región común**:
-     1. **Top Row:** Pill `#QuoteNumber` (`font-mono`) + Badge de Origen (`Sistema`/`Asesor`) a la izquierda; Badge de Estado a la derecha.
-     2. **Bloque Cliente:** Nombre/Razón social (`truncate text-sm font-semibold`) + línea secundaria monoespaciada (`Teléfono · CI/RUC · Ciudad`).
-     3. **Caja Resumen de Productos (`bg-[#F7F8FA] border-slate-100 rounded-lg p-2.5`):** Muestra hasta **3 líneas** (`• Nombre producto` truncado a la izquierda + `xCantidad Unidad` alineado a la derecha) y, si hay más, etiqueta `+N producto(s) más...`.
-     4. **Footer:** Total en `font-mono text-sm font-semibold` (o **`Precio por definir`** si `TotalAmount <= 0`; si es mixto con algún ítem en `$0`, muestra además pill ámbar `Precio por definir`), fecha de vencimiento (`Vence dd mmm`) y micro-affordance `Ver / Editar →`.
-5. **Estados de Interfaz:**
-   - **Loading:** Grilla de `9` `Skeleton` cards respetando la geometría de la tarjeta para evitar saltos de layout.
-   - **Empty State:** Contenedor con borde punteado, icono `FileText`, mensaje explicativo y CTA secundario **`+ Crear Proforma`**.
-   - **Paginación Inferior:** Contador `Mostrando X de Y proforma(s)` + botones `Anterior` / páginas con elipsis inteligente (`> 7` páginas) / `Siguiente`.
+1. **Cabecera Superior + CTA Primario:** Título `Proformas Comerciales` con descripción de vista agrupada por cliente + enlace botón **`Crear Proforma`** (`href="/proformas/nueva"`, `h-10 bg-blue-700`).
+2. **4 KPIs Clicables (`grid-cols-2 sm:grid-cols-4 gap-2`):**
+   - **`Total Proformas`** (`origin=all`, `status=all`)
+   - **`Sistema`** (`origin=sistema`, `status=all`, contador `text-purple-800`)
+   - **`Por aprobar`** (`origin=all`, `status=pending_approval`, contador `text-amber-700`)
+   - **`Vigentes`** (`origin=all`, `status=sent`, contador `text-blue-700`)
+3. **Barra Unificada de Filtros:**
+   - Control segmentado de origen (`Todas` · `Sistema` · `Asesor`), `<select aria-label="Filtrar por estado">` (con `Todos los estados` + 8 estados) y buscador global (`sm:w-80`) con debounce `280ms`.
+4. **Grilla 3×3 de Tarjetas Agrupadas por Cliente (`PAGE_SIZE = 9`, `1 -> 2 -> 3` cols):**
+   - Cada `<article>` representa **1 cliente** y mantiene altura uniforme en **4 filas**:
+     1. **Fila 1 — Cliente e Historial:** Nombre/Razón social a la izquierda + indicador de versiones a la derecha (si `versionsCount > 1`, botón interactivo en `text-blue-700` con icono `History` que abre `ClientQuotationsDrawer`; si `1 versión`, etiqueta sutil). Debajo, línea monoespaciada `formatClientMetaLine` (`Teléfono · RUC · Ciudad`).
+     2. **Fila 2 — Proforma Prioritaria + Badges:** `#QuoteNumber · v{Version}` en `font-mono` a la izquierda; `Badge` de origen (`Sistema` / `Asesor`) y `Badge` de estado a la derecha.
+     3. **Fila 3 — Caja Resumen (`bg-[#F7F8FA] min-h-[76px]`):** Muestra hasta **2 ítems** (`slice(0, 2)`) con badge `Por cotizar` si `unitPrice <= 0` y cantidad/unidad en `font-mono`, más indicador `+{extraCount} más...`. En la línea inferior muestra vigencia (`Sin emitir` o `Vence dd mmm`) a la izquierda y alerta `N ítem(s) en $0.00` (o resumen secundario `+N borrador(es)` / `+N vigente(s)`) a la derecha.
+     4. **Fila 4 — Footer Uniforme:** Total USD en `font-mono` (o **`Precio por definir`**) a la izquierda y siempre **2 acciones** a la derecha: botón **`PDF`** + enlace contextual:
+        - `pending_approval` con `$0.00` -> **`Cotizar`** (`bg-blue-700`, icono `Tag`)
+        - `pending_approval` con precios completos -> **`Revisar`** (`bg-blue-700`, icono `CheckCircle2`)
+        - `draft` -> **`Editar`** (borde neutro, icono `Pencil`)
+        - Resto de estados -> **`Ver`** (borde neutro, icono `Eye`)
+5. **Estados y Paginación:** `9` `Skeleton` cards en carga, estado vacío con CTA `Crear Proforma` y paginador inferior con elipsis inteligente (`> 7` páginas).
 
 ---
 
-### 5.3 Anatomía UI/UX de `ProformaEditorModal` (Modal Editor / Visor)
+### 5.3 Anatomía UI/UX de `ClientQuotationsDrawer` (Historial de Versiones)
 
-Modal centrado (`max-w-4xl`, `max-h-[92vh]`, `rounded-xl`, backdrop `bg-slate-900/45 backdrop-blur-[1px]`) con cierre por clic externo o tecla `Escape` (deshabilitado cuando está abierto encima `CatalogProductSearchModal`).
-
-1. **Cabecera del Modal:**
-   - Icono `FileText` + Título contextual (`Nueva Proforma Comercial` | `Proforma #...` | `Nueva versión de #...`) + Badges de Origen y Estado.
-   - Si la proforma existente no es editable (`sent`, `expired`, `won`, `lost`, `rejected`, `superseded`), expone el botón **`Nueva versión editable`** con icono `RotateCw`.
-2. **Zona de Banners de Feedback:**
-   - **Error (`rose`):** Mensajes de validación (p. ej. ítems en `$0.00` al intentar enviar/aprobar) o advertencia crítica de envío fuera de ventana 24h.
-   - **Éxito (`emerald`):** Confirmación de guardado, adición de ítems o envío.
-   - **Advertencia Proactiva Ventana 24h (`amber`):** Visible automáticamente cuando `isEditable` es `true` y el último mensaje del contacto seleccionado supera las `24 horas`, orientando al asesor a descargar el PDF manualmente o solicitar al cliente que escriba primero.
-3. **Sección 1 — Datos del Cliente y Condiciones (`bg-[#F7F8FA] rounded-xl p-4`):**
-   - Selector de contactos WhatsApp (cuando se crea proforma nueva) para autollenar teléfono y empresa/nombre.
-   - Grid responsive (`1 → 2 → 4` columnas): `Nombre / Razón social`, `Teléfono WhatsApp`, `RUC / Cédula`, `Ciudad`, `Pago`, `Entrega`, `Vigencia (días)` (`1..90`) y `Asesor comercial`.
-4. **Sección 2 — Productos en Proforma:**
-   - Botones de acción (en modo editable): **`+ Añadir producto del catálogo`** (abre buscador Opción C) e **`Ítem manual`** (inserta línea libre `MANUAL` en `$0.00`).
-   - Cada fila en grid de 12 columnas (`md:grid-cols-12`) permite editar inline:
-     - `Nombre del producto` (5 cols)
-     - `Código` monoespaciado (2 cols)
-     - `Cantidad (Unidad)` con stepper `-` / input numérico (`min 0.01`) / `+` (2 cols)
-     - `P. Unit. USD` con indicador ámbar **`Por cotizar`** cuando `unitPrice <= 0` (2 cols)
-     - Subtotal calculado al instante + botón `Trash2` eliminar (1 col).
-5. **Sección 3 — Totales y Descuento:**
-   - Controles a la izquierda: `Descuento %` (`0–50`, paso `0.5`) y checkbox `Incluir IVA 15%`.
-   - Desglose alineado a la derecha: Subtotal, Descuento (en `text-rose-700` si `> 0`), IVA 15% y Total destacado.
-6. **Barra de Acciones (Footer Sticky):**
-   - **Izquierda (utilidades y descarte):** `PDF` (descarga inmediata sin duplicar registro vía `/api/proforma/render`), `Copiar` (genera resumen formateado para pegar en WhatsApp con `*negritas*` y confirmación temporal `Copiado`) y `Rechazar` (solo si `status === 'pending_approval'`).
-   - **Derecha (progresión y cierre):**
-     - En borrador existente (`draft` o `pending_approval`): `Guardar cambios`.
-     - En proforma nueva: `Guardar borrador` (`draft` local `Asesor`).
-     - Acción principal de envío: `Guardar, Aprobar y Enviar` (para `pending_approval`), `Emitir Nueva Versión por WhatsApp` (en `newVersionMode`) o `Enviar Proforma por WhatsApp`.
+Panel deslizante derecho (`role="dialog"`, `aria-labelledby="client-drawer-title"`, cierre con `Escape` o clic fuera) que consulta hasta `50` versiones del cliente vía `/api/proforma?customerNumber=...`:
+- **Cabecera:** Nombre/teléfono del cliente, metadatos fiscales (`formatClientMetaLine`), aviso de ventana Meta 24h abierta o cerrada y filtro segmentado (`Todas` / `Activas` / `Históricas`).
+- **Cuerpo Temporal:** Separa visualmente las **versiones activas** (`pending_approval`, `draft`, `sent`) de las **versiones históricas** (`won`, `lost`, `rejected`, `expired`, `superseded`), usando puntos de línea temporal codificados por color (`getTimelineDotClass`). Cada fila ofrece acceso a **`Copiar WA`**, **`Nueva versión`**, **`PDF`** y **`Ver` / `Editar`**.
+- **Footer fijo:** Botón **`Nueva versión editable desde v{latestVersionNum}`** apuntando a `/proformas/nueva?from=...`.
 
 ---
 
-### 5.4 Anatomía UI/UX de `CatalogProductSearchModal` (Buscador Opción C)
+### 5.4 Anatomía UI/UX de `ProformaEditorPage` (`/proformas/nueva` y `/proformas/[quoteNumber]`)
 
-Diseñado bajo la estrategia **Opción C** para evitar que el `64.7%` del catálogo sin PVP cargado (`27,246` de `42,087` SKUs) quede oculto al equipo comercial:
+Página de pantalla completa (`flex h-full flex-col bg-[#F7F8FA]`) con **cabecera sticky**, banners contextuales y layout de **12 columnas (`max-w-[1440px]`, `lg:grid-cols-12`)**:
 
-1. **Barra de Búsqueda y Filtros:**
-   - Input principal con `autoFocus`, debounce de **`180 ms`** y cancelación automática de solicitudes previas con **`AbortController`** (evita *race conditions* al teclear rápido).
-   - Selector de marcas con conteo total (`Todas las marcas (N)`).
-   - Segmented control de precio iniciado en **`Todos`**: `Todos` · `Con PVP (14,841)` · `Sin PVP (27,246)`.
-2. **Lista de Resultados (`MODAL_PAGE_SIZE = 12`, `max-h-[46vh]` scrollable):**
-   - **Producto con PVP (`Price > 0`):** Fondo blanco, badge `PVP` esmeralda, precio formateado USD + unidad, botón oscuro `Añadir`.
-   - **Producto sin PVP (`Price <= 0`):** Borde y tinte ámbar suave (`border-amber-200 bg-amber-50/35`), badge **`Precio por cotizar`**, etiqueta `Por definir` y botón **`Añadir (sin PVP)`**.
-   - **Producto Descontinuado:** Badge rojo `Descontinuado` mostrando `Sust: {SubstituteCode}` si existe sustituto oficial.
-3. **Flujo de Multiselección en Lote + Vía de Escape:**
-   - Al añadir un producto, **el modal permanece abierto**, el botón cambia a estado confirmado verde **`✓ Añadido (xN)`** y el botón de cierre del footer actualiza el contador **`Listo (N añadidos)`**.
-   - Si no hay resultados para la búsqueda escrita, el estado vacío ofrece el botón directo **`+ Añadir "{texto buscado}" como ítem libre ($0.00)`** para incorporarlo con código `S/C` sin perder fluidez.
+1. **Cabecera Sticky:**
+   - Izquierda: Enlace **`Volver a Proformas`** (`ArrowLeft`), título `#QuoteNumber` / `Nueva Proforma Comercial` / `Nueva versión de #...`, versión padre si existe y `Badge` de Origen + Estado.
+   - Derecha:
+     - Menú secundario `MoreVertical` (`Más acciones`) en borradores `pending_approval` con confirmación inline en dos pasos para **`Rechazar proforma`**.
+     - Botones utilitarios **`Copiar WA`** (retroalimentación temporal `Copiado`) y **`PDF`** (descarga inmediata sin insertar filas).
+     - En proformas de solo lectura (`sent`, `expired`, `won`, `lost`, `rejected`, `superseded`): botón **`Nueva versión editable`** (`bg-blue-700`, icono `RotateCw`).
+2. **Banners de Contexto y Errores:**
+   - **`postEmitBanner` (ámbar tras emitir con ventana 24h cerrada):** Permite **`Descargar PDF`** y **`Copiar texto WA`** inmediatamente sin abandonar la vista.
+   - **Advertencia proactiva ventana 24h cerrada:** Visible cuando `windowInfo.windowOpen === false`, y actualizada dinámicamente al seleccionar otro cliente en el editor.
+   - Banners de error (`rose`) y éxito (`emerald`).
+3. **Columna Izquierda (`lg:col-span-8`, flujo principal):**
+   - **Sección 1 — Identidad del cliente:** Con colapso inteligente (`shouldStartClientExpanded`): si el contacto ya tiene nombre, teléfono, RUC y ciudad completos al abrir, se muestra resumido con botón **`Editar cliente`**; si faltan datos (`N/A` / `POR DEFINIR`) o se está creando una proforma, se despliega con selector de contactos WhatsApp, campos fiscales y botón **`Listo`** al completar.
+   - **Sección 2 — Productos en proforma:** Cabecera con contador de ítems, aviso *"Precios unitarios netos (sin IVA)"* y acciones **`Añadir del catálogo`** (abre `CatalogProductSearchModal`) e **`Ítem manual`** (`MANUAL` en `$0.00`). Tabla editable (`overflow-x-auto`) con nombre, SKU `font-mono`, stepper `-`/`input`/`+` de cantidad (`min 0.01`), `P. Unit. USD` con aviso `$0.00`, subtotal en vivo y botón eliminar (`Trash2`).
+   - **Sección 3 — Condiciones comerciales (`xl:grid-cols-4`):** `Pago`, `Entrega`, `Vigencia (días)` y `Asesor` (limpia el sufijo `(Borrador IA)` automáticamente mediante `stripBotAdvisorSuffix`).
+4. **Columna Derecha Sticky (`lg:sticky lg:top-6 lg:col-span-4`, Resumen Financiero):**
+   - Desglose en vivo: Subtotal, input `Descuento %` (`0–50`, paso `0.5`), checkbox `IVA 15%`, y **`Total proforma`** destacado en **`font-mono text-2xl font-bold tabular-nums`**.
+   - **Bloque de candado explícito:** Si `isEditable && unpricedCount > 0`, muestra caja ámbar con icono `Lock` indicando exactamente cuántos ítems faltan cotizar en `$0.00` y deshabilita el botón de envío.
+   - **Zona de acciones:** CTA primario ancho completo (`bg-blue-700`: **`Guardar, Aprobar y Enviar`** o **`Enviar Proforma por WhatsApp`**), acompañado debajo por botones en grilla (`Guardar cambios` / `Guardar borrador` y `PDF`).
 
 ---
 
-### 5.5 Usabilidad, Accesibilidad y Diseño Responsivo
+### 5.5 Anatomía UI/UX de `CatalogProductSearchModal` (Buscador Opción C)
+
+Diseñado bajo la estrategia **Opción C** para evitar que el `64.7%` del catálogo sin PVP (`27,246` de `42,087` SKUs) quede oculto al equipo comercial:
+
+1. **Búsqueda y Filtros:** Input con `autoFocus`, debounce **`180ms`** + **`AbortController`**, selector de marcas (`32` marcas) y segmented control iniciado en **`Todos`**: `Todos` · `Con PVP (14,841)` · `Sin PVP (27,246)`.
+2. **Resultados (`MODAL_PAGE_SIZE = 12`):**
+   - **Con PVP (`Price > 0`):** Fondo blanco, badge `PVP` esmeralda, precio USD + unidad y botón **`Añadir`**.
+   - **Sin PVP (`Price <= 0`):** Tinte ámbar suave (`border-amber-200 bg-amber-50/35`), badge **`Precio por cotizar`**, etiqueta `Por definir` y botón **`Añadir (sin PVP)`**.
+   - **Descontinuado:** Usa `isDiscontinuedProductStatus(product.Status)` (`src/lib/product-status.ts`) mostrando badge rojo `Descontinuado` y `Sust: {SubstituteCode}` si existe sustituto.
+3. **Multiselección en lote + Vía de escape:** El modal permanece abierto tras añadir (botón cambia a `Añadido (xN)` y el cierre muestra `Listo (N añadidos)`); si no hay coincidencias, ofrece `+ Añadir "{texto}" como ítem libre ($0.00)` con código `S/C`.
+
+---
+
+### 5.6 Usabilidad, Accesibilidad (WCAG AA) y Diseño Responsivo
 
 - **Responsive Design:**
-  - Grilla principal: `1` columna (móvil `< 768px`) → `2` columnas (`md >= 768px`) → `3` columnas (`xl >= 1280px`).
-  - KPIs clicables: `2x2` en móvil → `4` columnas en `sm >= 640px`.
-  - Editor modal: filas de formulario de `1 → 2 → 4` columnas y filas de productos apiladas en móvil vs `12` columnas horizontales en `md+`.
-- **Accesibilidad (WCAG):**
-  - Diálogos semánticos con `role="dialog"`, `aria-modal="true"`, `aria-labelledby` y `aria-describedby`.
-  - Grupos de botones segmentados con `role="group"` y `aria-label` descriptivos en todos los inputs y botones iconográficos (`Cerrar proforma`, `Eliminar ítem`, `Cerrar modal`).
-  - Indicadores visibles de foco por teclado (`focus-visible:ring-2`) y jerarquía de tamaños táctiles de `h-9` (`36px`) a `h-10` (`40px`) en acciones principales.
+  - `ProformasWorkspace`: grilla `1` col (`< md`) -> `2` cols (`md`) -> `3` cols (`xl`), KPIs `2x2 -> 4`.
+  - `ProformaEditorPage`: `1` columna apilada en móvil/tablet -> `8 + 4` columnas con rail financiero sticky en `lg+`; la tabla de productos conserva `overflow-x-auto` sin comprimir inputs numéricos ni steppers.
+  - `ClientQuotationsDrawer`: panel lateral de ancho completo en móvil (`max-w-xl` en desktop).
+- **Accesibilidad:** Diálogos con `role="dialog"` y cierre por `Escape`, grupos segmentados con `role="group"`, `aria-label` específicos por fila (`Cantidad fila N`, `Precio unitario fila N`, `Eliminar fila N`), confirmación inline de rechazo sin `window.confirm` y foco visible (`focus-visible:ring-2`).
 
 ---
 
@@ -358,9 +318,10 @@ Diseñado bajo la estrategia **Opción C** para evitar que el `64.7%` del catál
 
 | Escenario / Edge Case | Comportamiento exacto implementado |
 |---|---|
-| **Asesor intenta aprobar o enviar proforma con algún ítem en `$0.00`** | Bloqueado tanto en UI (`ProformaEditorModal`: mensaje de error inline) como en backend (`ApproveAndSendAsync`: error `400` con enlace a `/proformas`). Sí permite **`Guardar cambios`** y **`PDF`**. |
-| **Asesor pulsa el botón `PDF` varias veces mientras edita** | Invoca `POST /api/proforma/render`, descarga el PDF actualizado al instante con el mismo `QuoteNumber` y **no crea filas duplicadas** en SQLite. |
-| **Cliente completa nombre, cédula/RUC o ciudad en un turno posterior de WhatsApp** | Si existe un borrador abierto (`pending_approval`, `Origin = 'sistema'`) de menos de 3 horas, `UpdatePendingDraftAsync` lo enriquece *in-place* preservando el mismo `#QuoteNumber`. |
-| **Cliente pide producto no existente en catálogo por WhatsApp o en el buscador** | La IA lo crea con código/modelo o `S/C`, unidad/marca inferidas y `unitPrice = 0` (`Precio por definir`). En el CRM, el buscador permite **Opción C** + botón de escape para ítem libre `$0.00`. |
-| **Envío por WhatsApp a un cliente con ventana de 24h cerrada (`>= 24h`)** | El modal muestra banner preventivo antes de enviar; tras emitir, `AgentePower` guarda la versión en CRM (`sent`), advierte `windowOpen = false` y mantiene el modal abierto para que el asesor descargue el PDF y lo envíe manualmente. |
-| **Proforma abierta con más de `ValidityDays` (7 días por defecto) vencidos** | `expireOverdueAndRefreshDealValues()` la transiciona a `expired`, excluye su monto de `Contacts.DealValue`, bloquea edición directa y habilita **`Nueva versión editable`**. |
+| **Cliente posee múltiples proformas abiertas o históricas** | `ProformasWorkspace` agrupa todas en **1 tarjeta por cliente** con su `primaryQuote`; pulsar el botón `N versiones` abre `ClientQuotationsDrawer` con filtros `Todas`/`Activas`/`Históricas`. |
+| **Acceso a `/proformas/[quoteNumber]` con número inexistente** | El Server Component renderiza una vista limpia de *Proforma no encontrada* con botón directo **`Volver a Proformas`** en lugar de fallar con error 500. |
+| **Asesor intenta aprobar o enviar con algún ítem en `$0.00`** | El rail derecho muestra bloqueo explícito con icono `Lock` y deshabilita el CTA de envío/aprobación (también validado en `AgentePower`); sí permite **`Guardar cambios`** y **`PDF`**. |
+| **Cliente tiene datos fiscales completos vs. placeholders (`N/A` / `POR DEFINIR`)** | `shouldStartClientExpanded` abre la Sección 1 colapsada (resumen limpio + `Editar cliente`) cuando los datos están completos y expandida automáticamente si falta RUC, ciudad, nombre o teléfono. |
+| **Asesor emite o aprueba con ventana Meta 24h cerrada (`windowOpen === false`)** | El backend registra la versión oficial (`sent`), advierte `windowOpen = false` y `ProformaEditorPage` muestra `postEmitBanner` con **`Descargar PDF`** y **`Copiar texto WA`** listos para envío manual. |
+| **Proforma ya enviada (`sent`), vencida (`expired`) o cerrada (`won`/`lost`/`rejected`/`superseded`)** | Se abre en solo lectura en `/proformas/[quoteNumber]` y expone **`Nueva versión editable`** hacia `/proformas/nueva?from=...` (creando versión `v+1` con `Origin = 'asesor'` y marcando la anterior como `superseded`). |
+| **Usuario con rol `admin` intenta abrir rutas o APIs de proformas** | `requireRoleSession(request, ['advisor', 'sales_manager'])` responde **HTTP `403`**, preservando el aislamiento RBAC del rol administrativo. |
