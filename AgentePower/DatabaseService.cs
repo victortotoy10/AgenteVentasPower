@@ -1266,7 +1266,22 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     WHEN 'superseded' THEN 'superseded'
                     ELSE NULL
                 END AS ReasonCode,
-                'Migración inicial Capa 2 (estado origen: ' || COALESCE(q.Status, 'draft') || ')' AS ReasonNote,
+                CASE
+                    WHEN LOWER(COALESCE(q.Status, '')) = 'superseded' THEN COALESCE(
+                        (
+                            SELECT c.QuoteNumber
+                            FROM Quotations c
+                            WHERE c.ParentQuoteId = q.Id
+                            ORDER BY c.Id DESC
+                            LIMIT 1
+                        ),
+                        'Migración inicial Capa 2 (estado origen: superseded)'
+                    )
+                    ELSE COALESCE(
+                        NULLIF(TRIM(q.LostReason), ''),
+                        'Migración inicial Capa 2 (estado origen: ' || COALESCE(q.Status, 'draft') || ')'
+                    )
+                END AS ReasonNote,
                 COALESCE(q.ClosedAt, q.CreatedAt, CURRENT_TIMESTAMP) AS CreatedAt
             FROM Quotations q
             WHERE LOWER(COALESCE(q.Status, 'draft')) IN (
@@ -1310,20 +1325,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
             UPDATE Quotations
             SET AdvisorName = NULL
-            WHERE Status = 'pendiente'
-              AND (
-                  LOWER(COALESCE(Origin, '')) = 'sistema'
-                  OR COALESCE(AdvisorName, '') LIKE '%Borrador IA%'
-                  OR COALESCE(AdvisorName, '') LIKE '%AgentePower%'
-                  OR COALESCE(AdvisorName, '') LIKE '%Bot IA%'
-              )
-              AND (
-                  AdvisorName IS NULL
-                  OR TRIM(AdvisorName) = ''
-                  OR AdvisorName LIKE '%Borrador IA%'
-                  OR AdvisorName LIKE '%AgentePower%'
-                  OR AdvisorName LIKE '%Bot IA%'
-              );
+            WHERE AdvisorName LIKE '%(Borrador IA)%'
+               OR TRIM(COALESCE(AdvisorName, '')) = '';
         """;
         cmd.ExecuteNonQuery();
         tx.Commit();
