@@ -1267,20 +1267,14 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     ELSE NULL
                 END AS ReasonCode,
                 CASE
-                    WHEN LOWER(COALESCE(q.Status, '')) = 'superseded' THEN COALESCE(
-                        (
-                            SELECT c.QuoteNumber
-                            FROM Quotations c
-                            WHERE c.ParentQuoteId = q.Id
-                            ORDER BY c.Id DESC
-                            LIMIT 1
-                        ),
-                        'Migración inicial Capa 2 (estado origen: superseded)'
+                    WHEN LOWER(COALESCE(q.Status, '')) = 'superseded' THEN (
+                        SELECT c.QuoteNumber
+                        FROM Quotations c
+                        WHERE c.ParentQuoteId = q.Id
+                        ORDER BY c.Id DESC
+                        LIMIT 1
                     )
-                    ELSE COALESCE(
-                        NULLIF(TRIM(q.LostReason), ''),
-                        'Migración inicial Capa 2 (estado origen: ' || COALESCE(q.Status, 'draft') || ')'
-                    )
+                    ELSE NULLIF(TRIM(q.LostReason), '')
                 END AS ReasonNote,
                 COALESCE(q.ClosedAt, q.CreatedAt, CURRENT_TIMESTAMP) AS CreatedAt
             FROM Quotations q
@@ -1327,6 +1321,12 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             SET AdvisorName = NULL
             WHERE AdvisorName LIKE '%(Borrador IA)%'
                OR TRIM(COALESCE(AdvisorName, '')) = '';
+
+            UPDATE QuotationStatusHistory
+            SET ReasonNote = NULL
+            WHERE ReasonNote LIKE 'Migración inicial%'
+               OR ReasonNote LIKE 'Migracion inicial%'
+               OR ReasonNote LIKE '%(estado origen:%';
         """;
         cmd.ExecuteNonQuery();
         tx.Commit();
@@ -2212,7 +2212,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 SELECT {QuotationSelectColumns}
                 FROM Quotations
                 WHERE Status = 'aprobado'
-                  AND (ValidUntil IS NULL OR ValidUntil >= CURRENT_TIMESTAMP)
+                  AND (ValidUntil IS NULL OR TRIM(ValidUntil) = '' OR (CASE WHEN length(trim(ValidUntil)) = 10 THEN trim(ValidUntil) ELSE date(ValidUntil, '-5 hours') END) >= date('now', '-5 hours'))
                   AND (@CustomerNumber = '' OR CustomerNumber = @CustomerNumber)
                 ORDER BY CreatedAt DESC, Id DESC
                 LIMIT @Limit;
@@ -2921,7 +2921,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                         FROM Quotations
                         WHERE Status = 'aprobado'
                           AND ValidUntil IS NOT NULL
-                          AND ValidUntil < CURRENT_TIMESTAMP;
+                          AND TRIM(ValidUntil) != ''
+                          AND (CASE WHEN length(trim(ValidUntil)) = 10 THEN trim(ValidUntil) ELSE date(ValidUntil, '-5 hours') END) < date('now', '-5 hours');
                     """;
                     await using var reader = await selCmd.ExecuteReaderAsync();
                     while (await reader.ReadAsync())
@@ -2995,7 +2996,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 FROM Quotations
                 WHERE CustomerNumber = @Num
                   AND Status = 'aprobado'
-                  AND (ValidUntil IS NULL OR ValidUntil >= CURRENT_TIMESTAMP);
+                  AND (ValidUntil IS NULL OR TRIM(ValidUntil) = '' OR (CASE WHEN length(trim(ValidUntil)) = 10 THEN trim(ValidUntil) ELSE date(ValidUntil, '-5 hours') END) >= date('now', '-5 hours'));
             """;
             sumCmd.Parameters.AddWithValue("@Num", customerNumber);
             var sum = Convert.ToDouble(await sumCmd.ExecuteScalarAsync() ?? 0.0);
