@@ -270,7 +270,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 Company TEXT,
                 Channel TEXT DEFAULT 'whatsapp',
                 Stage TEXT DEFAULT 'lead',
-                AssignedAdvisor TEXT DEFAULT 'Ing. Kely Pacalla',
+                AssignedAdvisor TEXT DEFAULT 'Kely Pacalla',
                 DealValue REAL DEFAULT 0.0,
                 UnreadCount INTEGER DEFAULT 0,
                 LastMessage TEXT,
@@ -587,7 +587,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         if (!string.IsNullOrWhiteSpace(primaryAdv))
         {
             var isSup = supervisors.Contains(primaryAdv);
-            SeedAdvisor(primaryAdv, "Ing. Kely Pacalla", isSup ? "supervisor" : "advisor", isSup ? supMax : advMax);
+            SeedAdvisor(primaryAdv, "Kely Pacalla", isSup ? "supervisor" : "advisor", isSup ? supMax : advMax);
         }
         foreach (var extraPhone in extraAdvisors)
         {
@@ -1329,6 +1329,22 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             WHERE ReasonNote LIKE 'Migración inicial%'
                OR ReasonNote LIKE 'Migracion inicial%'
                OR ReasonNote LIKE '%(estado origen:%';
+
+            UPDATE Contacts
+            SET AssignedAdvisor = 'Kely Pacalla'
+            WHERE LOWER(TRIM(COALESCE(AssignedAdvisor, ''))) = 'ing. kely pacalla';
+
+            UPDATE Quotations
+            SET AdvisorName = 'Kely Pacalla'
+            WHERE LOWER(TRIM(COALESCE(AdvisorName, ''))) = 'ing. kely pacalla';
+
+            UPDATE QuotationStatusHistory
+            SET ActorName = 'Kely Pacalla'
+            WHERE LOWER(TRIM(COALESCE(ActorName, ''))) = 'ing. kely pacalla';
+
+            UPDATE Advisors
+            SET Name = 'Kely Pacalla'
+            WHERE LOWER(TRIM(COALESCE(Name, ''))) = 'ing. kely pacalla';
         """;
         cmd.ExecuteNonQuery();
         tx.Commit();
@@ -1429,7 +1445,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
                 INSERT INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, DealValue, UnreadCount, LastMessage, LastMessageAt)
-                VALUES (@CustomerNumber, @Name, '', 'whatsapp', 'lead', 'Ing. Kely Pacalla', 0.0, @InitialUnread, @LastMessage, CURRENT_TIMESTAMP)
+                VALUES (@CustomerNumber, @Name, '', 'whatsapp', 'lead', 'Kely Pacalla', 0.0, @InitialUnread, @LastMessage, CURRENT_TIMESTAMP)
                 ON CONFLICT(CustomerNumber) DO UPDATE SET
                     Name = CASE
                         WHEN @HasProfileName = 1 AND (Contacts.Name LIKE 'Cliente %' OR Contacts.Name = '' OR Contacts.Name IS NULL)
@@ -1579,7 +1595,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
                 INSERT OR IGNORE INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, DealValue, UnreadCount, LastMessageAt)
-                VALUES (@CustomerNumber, @DefaultName, '', 'whatsapp', COALESCE(@Stage, 'lead'), 'Ing. Kely Pacalla', 0.0, 0, CURRENT_TIMESTAMP);
+                VALUES (@CustomerNumber, @DefaultName, '', 'whatsapp', COALESCE(@Stage, 'lead'), 'Kely Pacalla', 0.0, 0, CURRENT_TIMESTAMP);
 
                 INSERT OR IGNORE INTO ConversationSettings (CustomerNumber, BotActive, Priority, InactivityNudgeSent)
                 VALUES (@CustomerNumber, 1, 'normal', 0);
@@ -1603,7 +1619,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
                 UPDATE Contacts
                 SET Stage = COALESCE(@Stage, Stage),
-                    AssignedAdvisor = 'Ing. Kely Pacalla'
+                    AssignedAdvisor = COALESCE(NULLIF(TRIM(AssignedAdvisor), ''), 'Kely Pacalla')
                 WHERE CustomerNumber = @CustomerNumber AND @Stage IS NOT NULL;
             """;
             cmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
@@ -3213,11 +3229,11 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
         if (supervisors.Contains(norm))
         {
-            return new AdvisorProfile(norm, norm == primaryAdv ? "Ing. Kely Pacalla" : $"Supervisor {norm[^4..]}", "supervisor", supMax, true);
+            return new AdvisorProfile(norm, norm == primaryAdv ? "Kely Pacalla" : $"Supervisor {norm[^4..]}", "supervisor", supMax, true);
         }
         if (norm == primaryAdv || extraAdvisors.Contains(norm))
         {
-            return new AdvisorProfile(norm, norm == primaryAdv ? "Ing. Kely Pacalla" : $"Asesor {norm[^4..]}", "advisor", advMax, true);
+            return new AdvisorProfile(norm, norm == primaryAdv ? "Kely Pacalla" : $"Asesor {norm[^4..]}", "advisor", advMax, true);
         }
         return null;
     }

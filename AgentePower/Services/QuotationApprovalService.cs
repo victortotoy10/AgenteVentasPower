@@ -388,7 +388,7 @@ public sealed class QuotationApprovalService(
         }
 
         var pct = Math.Clamp(discountPercent, 0.0, maxDiscountPercent);
-        var effectiveAdvisor = string.IsNullOrWhiteSpace(approverName) ? "Ing. Kely Pacalla" : approverName.Trim();
+        var effectiveAdvisor = string.IsNullOrWhiteSpace(approverName) ? "Kely Pacalla" : approverName.Trim();
         var effectiveActorType = DatabaseService.NormalizeActorType(actorType);
         var deliveryNote = string.IsNullOrWhiteSpace(customDeliveryNote) ? "TIEMPO DE ENTREGA INMEDIATO" : customDeliveryNote.Trim();
         var validityDays = q.ValidityDays > 0 ? Math.Clamp(q.ValidityDays, 1, 90) : options.ProformaValidityDays;
@@ -477,7 +477,7 @@ public sealed class QuotationApprovalService(
                 StatusCode: 400);
         }
 
-        var effectiveActor = string.IsNullOrWhiteSpace(advisorName) ? "Ing. Kely Pacalla" : advisorName.Trim();
+        var effectiveActor = string.IsNullOrWhiteSpace(advisorName) ? "Kely Pacalla" : advisorName.Trim();
         var effectiveActorType = DatabaseService.NormalizeActorType(actorType);
         var cleanNote = string.IsNullOrWhiteSpace(reasonNote) ? null : reasonNote.Trim();
 

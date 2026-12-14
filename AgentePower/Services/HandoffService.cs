@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 namespace AgentePower.Services;
 
 /// <summary>
-/// Evalúa disparadores de traspaso a asesor humano (Ing. Kely Pacalla) y envía alertas con cooldown de 30 minutos.
+/// Evalúa disparadores de traspaso a asesor humano (Kely Pacalla) y envía alertas con cooldown de 30 minutos.
 /// </summary>
 public sealed class HandoffService(
     IConversationStore conversationStore,
@@ -169,7 +169,7 @@ public sealed class HandoffService(
 
             Comandos rápidos desde aquí:
             `/historial {state.CustomerNumber}`
-            `/r {state.CustomerNumber} Hola, le saluda la Ing. Kely Pacalla...`
+            `/r {state.CustomerNumber} Hola, le saluda Kely Pacalla...`
             """;
 
         await whatsAppClient.SendTextAsync(options.AdvisorWhatsAppNumber, textoAlerta);

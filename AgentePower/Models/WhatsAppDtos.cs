@@ -169,7 +169,7 @@ public record ProformaApiPayload(
         Warranty: string.IsNullOrWhiteSpace(Warranty) ? "12 MESES" : Warranty.Trim(),
         PaymentTerms: string.IsNullOrWhiteSpace(PaymentTerms) ? "CONTADO" : PaymentTerms.Trim(),
         AdvisorName: string.IsNullOrWhiteSpace(AdvisorName)
-            ? (string.Equals(status, "pendiente", StringComparison.OrdinalIgnoreCase) ? null : "Ing. Kely Pacalla")
+            ? (string.Equals(status, "pendiente", StringComparison.OrdinalIgnoreCase) ? null : "Kely Pacalla")
             : AdvisorName.Trim(),
         Status: status,
         ValidityDays: ValidityDays is > 0 ? Math.Clamp(ValidityDays.Value, 1, 90) : 7,
