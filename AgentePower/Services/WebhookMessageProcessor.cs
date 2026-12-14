@@ -289,7 +289,7 @@ public sealed class WebhookMessageProcessor(
         var respuestaCliente = Regex.Replace(respuestaBrutaIa, @"\[\[(?:PROFORMA_BORRADOR|PROFORMA_REF):[^\]]*\]\]", string.Empty, RegexOptions.IgnoreCase).Trim();
         if (string.IsNullOrWhiteSpace(respuestaCliente))
         {
-            respuestaCliente = "Hemos registrado el borrador de su proforma. Nuestro equipo comercial validará disponibilidad y condiciones para remitírsela a la brevedad.";
+            respuestaCliente = "Hemos registrado su proforma pendiente de revisión. Nuestro equipo comercial validará disponibilidad y condiciones para remitírsela a la brevedad.";
         }
 
         // 5b. Si el modelo incluyó marcador [[PROFORMA_BORRADOR:...]], generar PDF ANTES de responder (garantía anti-mentira)

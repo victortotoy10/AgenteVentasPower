@@ -133,8 +133,8 @@ public sealed class QuotationApprovalService(
             var unpricedCount = parsedItems.Count(i => i.UnitPrice <= 0.0);
             var hasUnpricedItems = unpricedCount > 0;
             var deliveryNote = hasUnpricedItems
-                ? "BORRADOR SISTEMA - COMPLETAR PRECIOS, VALIDAR STOCK Y DESCUENTO EN CRM"
-                : "BORRADOR PENDIENTE DE APROBACIÓN - VALIDAR STOCK Y DESCUENTO";
+                ? "PROFORMA PENDIENTE - COMPLETAR PRECIOS, VALIDAR STOCK Y DESCUENTO EN CRM"
+                : "PROFORMA PENDIENTE DE APROBACIÓN - VALIDAR STOCK Y DESCUENTO";
             var itemsLogSummary = string.Join(", ", parsedItems.Select(i => $"{i.Code}x{i.Quantity:0.##}"));
 
             if (recentOpenDraft != null)
@@ -184,11 +184,11 @@ public sealed class QuotationApprovalService(
                         state.CustomerNumber,
                         priority: "high",
                         stage: upStage,
-                        handoffReason: $"Proforma borrador #{recentOpenDraft.QuoteNumber} actualizada desde conversación",
+                        handoffReason: $"Proforma pendiente #{recentOpenDraft.QuoteNumber} actualizada desde conversación",
                         markNotified: true);
 
                     await NotifyAdvisorDraftAsync(state, recentOpenDraft.QuoteNumber, effectiveName, effectiveRuc, effectiveCity, parsedItems, updatedTotals, pdfBytes, fileName, hasUnpricedItems, unpricedCount, isUpdate: true);
-                    Console.WriteLine($"[PROFORMA BORRADOR ACTUALIZADA] #{recentOpenDraft.QuoteNumber} para {state.CustomerNumber} ({effectiveName}) (items={parsedItems.Count}: {itemsLogSummary}).");
+                    Console.WriteLine($"[PROFORMA PENDIENTE ACTUALIZADA] #{recentOpenDraft.QuoteNumber} para {state.CustomerNumber} ({effectiveName}) (items={parsedItems.Count}: {itemsLogSummary}).");
                     return recentOpenDraft.QuoteNumber;
                 }
             }
@@ -217,18 +217,18 @@ public sealed class QuotationApprovalService(
                 priority: "high",
                 stage: targetStage,
                 handoffReason: hasUnpricedItems
-                    ? $"Proforma borrador #{result.QuoteNumber} con ítems por cotizar en CRM"
-                    : $"Proforma borrador #{result.QuoteNumber} pendiente de aprobación",
+                    ? $"Proforma pendiente #{result.QuoteNumber} con ítems por cotizar en CRM"
+                    : $"Proforma pendiente #{result.QuoteNumber} por aprobar",
                 markNotified: true);
 
             await NotifyAdvisorDraftAsync(state, result.QuoteNumber, effectiveName, effectiveRuc, effectiveCity, parsedItems, result.Totals, result.PdfBytes, result.FileName, hasUnpricedItems, unpricedCount, isUpdate: false);
 
-            Console.WriteLine($"[PROFORMA BORRADOR] #{result.QuoteNumber} creada para {state.CustomerNumber} ({effectiveName}) (items={parsedItems.Count}, unpriced={unpricedCount}: {itemsLogSummary}).");
+            Console.WriteLine($"[PROFORMA PENDIENTE] #{result.QuoteNumber} creada para {state.CustomerNumber} ({effectiveName}) (items={parsedItems.Count}, unpriced={unpricedCount}: {itemsLogSummary}).");
             return result.QuoteNumber;
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[AVISO PROFORMA BORRADOR] No se pudo generar borrador: {ex.Message}");
+            Console.WriteLine($"[AVISO PROFORMA PENDIENTE] No se pudo generar proforma pendiente: {ex.Message}");
             return null;
         }
     }
@@ -262,7 +262,7 @@ public sealed class QuotationApprovalService(
 
         if (!isUpdate)
         {
-            var caption = $"📋 *Proforma Borrador No. {quoteNumber}* ({clientName})\n{totalLabel}\n⚠️ _NO enviada al cliente todavía._";
+            var caption = $"📋 *Proforma Pendiente No. {quoteNumber}* ({clientName})\n{totalLabel}\n⚠️ _NO enviada al cliente todavía._";
             await whatsAppClient.SendDocumentAsync(options.AdvisorWhatsAppNumber, pdfBytes, fileName, caption);
         }
 
@@ -275,8 +275,8 @@ public sealed class QuotationApprovalService(
         {
             var shortItems = string.Join(", ", parsedItems.Take(3).Select(i => $"{i.Name} x {i.Quantity:0.##}"));
             var tplSummary = hasUnpricedItems
-                ? $"Proforma borrador {headerTag.ToLowerInvariant()} #{quoteNumber} ({ivaSummaryText}, {unpricedCount} item(s) sin precio): {shortItems}. Completa precios y aprueba en CRM."
-                : $"Proforma borrador {headerTag.ToLowerInvariant()} #{quoteNumber} (Total ${totals.Total:0.00} USD, {ivaLabel}): {shortItems}. Aprueba en CRM o responde /aprobar {quoteNumber} 15% (o 0%)";
+                ? $"Proforma pendiente {headerTag.ToLowerInvariant()} #{quoteNumber} ({ivaSummaryText}, {unpricedCount} item(s) sin precio): {shortItems}. Completa precios y aprueba en CRM."
+                : $"Proforma pendiente {headerTag.ToLowerInvariant()} #{quoteNumber} (Total ${totals.Total:0.00} USD, {ivaLabel}): {shortItems}. Aprueba en CRM o responde /aprobar {quoteNumber} 15% (o 0%)";
 
             var okTpl = await whatsAppClient.SendTemplateAsync(
                 options.AdvisorWhatsAppNumber,

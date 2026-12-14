@@ -78,10 +78,10 @@ public sealed class AdvisorCommandService(
                 : "Asesor Comercial";
             var scopeLabel = isSupervisor
                 ? "Global (todo el equipo)"
-                : "Tus proformas + borradores sin asignar";
+                : "Gestión solo en clientes asignados por Gerencia (demás en solo lectura)";
             var rejectHelp = isSupervisor
                 ? "Anular proforma pendiente o aprobada"
-                : "Descartar borrador pendiente";
+                : "Descartar proforma pendiente asignada";
             var supervisionSection = isSupervisor
                 ? """
 
@@ -97,7 +97,7 @@ public sealed class AdvisorCommandService(
 
                 *Consulta*
                 • */pendientes* — Clientes en espera/pausa (con ventana 24h).
-                • */proformas* — Borradores por aprobar + enviadas vigentes.
+                • */proformas* — Proformas pendientes por aprobar + aprobadas vigentes.
                 • */ver <num_proforma>* — Detalle de ítems, IVA, totales y vigencia.
                 • */historial <número>* — Últimos 10 mensajes y notas internas.
 
@@ -127,8 +127,13 @@ public sealed class AdvisorCommandService(
             {
                 var estado = l.BotActive ? "IA recopilando" : "HUMANO ACTIVO";
                 var window = await FormatWindowBadgeAsync(l.CustomerNumber);
+                var ownershipBadge = isSupervisor
+                    ? (string.IsNullOrWhiteSpace(l.AssignedAdvisor) ? "" : $" | {l.AssignedAdvisor}")
+                    : (CanManageContact(advisor, isSupervisor, l.AssignedAdvisor)
+                        ? " | Asignado a ti"
+                        : $" | Solo lectura: {(string.IsNullOrWhiteSpace(l.AssignedAdvisor) ? "Gerencia" : l.AssignedAdvisor)}");
                 var preview = l.LastMessage.Length > 55 ? l.LastMessage[..52] + "..." : l.LastMessage;
-                sb.AppendLine($"• *{l.Name}* (`{l.CustomerNumber}`) [{estado} | {window}]");
+                sb.AppendLine($"• *{l.Name}* (`{l.CustomerNumber}`) [{estado} | {window}{ownershipBadge}]");
                 sb.AppendLine($"  _{preview}_");
             }
             await ReplyAndAuditAsync(sb.ToString().TrimEnd());
@@ -138,25 +143,39 @@ public sealed class AdvisorCommandService(
         if (cmd == "/proformas")
         {
             await quotationStore.ExpireOverdueQuotationsAsync();
-            var pending = (await quotationStore.GetPendingApprovalQuotationsAsync(limit: 15))
-                .Where(q => CanAccessQuotation(advisor, isSupervisor, q))
-                .Take(10)
-                .ToList();
-            var activeSent = (await quotationStore.GetActiveSentQuotationsAsync(limit: 15))
-                .Where(q => CanAccessQuotation(advisor, isSupervisor, q))
-                .Take(10)
-                .ToList();
+            var rawPending = await quotationStore.GetPendingApprovalQuotationsAsync(limit: 25);
+            var rawActive = await quotationStore.GetActiveSentQuotationsAsync(limit: 25);
+
+            var pending = new List<QuotationRecord>();
+            foreach (var q in rawPending)
+            {
+                if (await CanAccessQuotationAsync(advisor, isSupervisor, q))
+                {
+                    pending.Add(q);
+                    if (pending.Count >= 10) break;
+                }
+            }
+
+            var activeSent = new List<QuotationRecord>();
+            foreach (var q in rawActive)
+            {
+                if (await CanAccessQuotationAsync(advisor, isSupervisor, q))
+                {
+                    activeSent.Add(q);
+                    if (activeSent.Count >= 10) break;
+                }
+            }
 
             if (pending.Count == 0 && activeSent.Count == 0)
             {
-                await ReplyAndAuditAsync("No hay borradores pendientes ni proformas enviadas vigentes en tu alcance en este momento.");
+                await ReplyAndAuditAsync("No hay proformas pendientes ni proformas aprobadas vigentes en tu alcance en este momento.");
                 return;
             }
 
             var sb = new StringBuilder();
             if (pending.Count > 0)
             {
-                sb.AppendLine("*1) Borradores por aprobar:*");
+                sb.AppendLine("*1) Proformas pendientes por aprobar:*");
                 foreach (var q in pending)
                 {
                     var window = await FormatWindowBadgeAsync(q.CustomerNumber);
@@ -168,7 +187,7 @@ public sealed class AdvisorCommandService(
             if (activeSent.Count > 0)
             {
                 if (sb.Length > 0) sb.AppendLine();
-                sb.AppendLine("*2) Enviadas vigentes en negociación:*");
+                sb.AppendLine("*2) Proformas aprobadas vigentes:*");
                 foreach (var q in activeSent)
                 {
                     var validTxt = FormatEcuadorDate(q.ValidUntil);
@@ -197,9 +216,10 @@ public sealed class AdvisorCommandService(
                 await ReplyAndAuditAsync($"❌ No encontré la proforma `{tokens[1]}`.", success: false, quote: quoteNo);
                 return;
             }
-            if (!CanAccessQuotation(advisor, isSupervisor, q))
+            if (!await CanAccessQuotationAsync(advisor, isSupervisor, q))
             {
-                await ReplyAndAuditAsync($"🚫 La proforma *#{q.QuoteNumber}* está asignada a *{q.AdvisorName}*. Solo ese asesor o Gerencia Comercial puede consultarla.", success: false, target: q.CustomerNumber, quote: q.QuoteNumber);
+                var ownerName = string.IsNullOrWhiteSpace(q.AdvisorName) ? "Gerencia Comercial" : q.AdvisorName;
+                await ReplyAndAuditAsync($"🚫 La proforma *#{q.QuoteNumber}* está fuera de tu asignación ({ownerName}). Solicita asignación a Gerencia Comercial.", success: false, target: q.CustomerNumber, quote: q.QuoteNumber);
                 return;
             }
 
@@ -311,14 +331,23 @@ public sealed class AdvisorCommandService(
             }
 
             var existingQuote = await quotationStore.GetQuotationByNumberAsync(quoteNo);
-            if (existingQuote != null && !CanAccessQuotation(advisor, isSupervisor, existingQuote))
+            if (existingQuote != null)
             {
-                await ReplyAndAuditAsync(
-                    $"🚫 No puedes aprobar la proforma *#{existingQuote.QuoteNumber}* porque está asignada a *{existingQuote.AdvisorName}*.",
-                    success: false,
-                    target: existingQuote.CustomerNumber,
-                    quote: existingQuote.QuoteNumber);
-                return;
+                var contactState = await conversationStore.GetConversationStateAsync(existingQuote.CustomerNumber);
+                if (!isSupervisor &&
+                    !CanManageContact(advisor, isSupervisor, contactState.AssignedAdvisor) &&
+                    NormalizeAdvisorKey(existingQuote.AdvisorName) != NormalizeAdvisorKey(advisor.Name))
+                {
+                    var ownerLabel = string.IsNullOrWhiteSpace(contactState.AssignedAdvisor)
+                        ? (string.IsNullOrWhiteSpace(existingQuote.AdvisorName) ? "Gerencia Comercial" : existingQuote.AdvisorName)
+                        : contactState.AssignedAdvisor;
+                    await ReplyAndAuditAsync(
+                        $"🚫 Solo lectura: el cliente de la proforma *#{existingQuote.QuoteNumber}* está asignado a *{ownerLabel}*. Solicita asignación a Gerencia Comercial para aprobarla.",
+                        success: false,
+                        target: existingQuote.CustomerNumber,
+                        quote: existingQuote.QuoteNumber);
+                    return;
+                }
             }
 
             var actorType = isSupervisor ? "sales_manager" : "advisor";
@@ -355,10 +384,16 @@ public sealed class AdvisorCommandService(
             var existingQuote = await quotationStore.GetQuotationByNumberAsync(quoteNo);
             if (existingQuote != null)
             {
-                if (!CanAccessQuotation(advisor, isSupervisor, existingQuote))
+                var contactState = await conversationStore.GetConversationStateAsync(existingQuote.CustomerNumber);
+                if (!isSupervisor &&
+                    !CanManageContact(advisor, isSupervisor, contactState.AssignedAdvisor) &&
+                    NormalizeAdvisorKey(existingQuote.AdvisorName) != NormalizeAdvisorKey(advisor.Name))
                 {
+                    var ownerLabel = string.IsNullOrWhiteSpace(contactState.AssignedAdvisor)
+                        ? (string.IsNullOrWhiteSpace(existingQuote.AdvisorName) ? "Gerencia Comercial" : existingQuote.AdvisorName)
+                        : contactState.AssignedAdvisor;
                     await ReplyAndAuditAsync(
-                        $"🚫 No puedes anular la proforma *#{existingQuote.QuoteNumber}* porque está asignada a *{existingQuote.AdvisorName}*.",
+                        $"🚫 Solo lectura: el cliente de la proforma *#{existingQuote.QuoteNumber}* está asignado a *{ownerLabel}*. Solicita asignación a Gerencia Comercial.",
                         success: false,
                         target: existingQuote.CustomerNumber,
                         quote: existingQuote.QuoteNumber);
@@ -368,7 +403,7 @@ public sealed class AdvisorCommandService(
                 if (!isSupervisor && !string.Equals(existingQuote.Status, "pendiente", StringComparison.OrdinalIgnoreCase))
                 {
                     await ReplyAndAuditAsync(
-                        $"🚫 Como Asesor Comercial solo puedes usar */rechazar* en borradores *pendientes*. Para anular una proforma *{existingQuote.Status}*, solicita a Gerencia Comercial o hazlo desde el CRM.",
+                        $"🚫 Como Asesor Comercial solo puedes usar */rechazar* en proformas *pendientes*. Para anular una proforma *{existingQuote.Status}*, solicita a Gerencia Comercial o hazlo desde el CRM.",
                         success: false,
                         target: existingQuote.CustomerNumber,
                         quote: existingQuote.QuoteNumber);
@@ -424,6 +459,12 @@ public sealed class AdvisorCommandService(
 
             var noteBody = parts[2].Trim();
             var state = await conversationStore.GetConversationStateAsync(targetNumber);
+            if (!CanManageContact(advisor, isSupervisor, state.AssignedAdvisor))
+            {
+                var ownerLabel = string.IsNullOrWhiteSpace(state.AssignedAdvisor) ? "Gerencia Comercial" : state.AssignedAdvisor;
+                await ReplyAndAuditAsync($"🚫 Solo lectura: *{state.Name}* está asignado a *{ownerLabel}*. Solicita asignación a Gerencia Comercial para guardar notas.", success: false, target: targetNumber);
+                return;
+            }
             var ecTime = DateTime.UtcNow.AddHours(-5).ToString("dd/MM HH:mm", CultureInfo.InvariantCulture);
             var stamp = $"[{ecTime} {advisor.Name}]: {noteBody}";
             var combined = string.IsNullOrWhiteSpace(state.InternalNotes)
@@ -454,9 +495,12 @@ public sealed class AdvisorCommandService(
             }
 
             var window = await FormatWindowBadgeAsync(targetNumber);
+            var ownerTxt = string.IsNullOrWhiteSpace(state.AssignedAdvisor) ? "Gerencia Comercial" : state.AssignedAdvisor;
+            var accessTxt = CanManageContact(advisor, isSupervisor, state.AssignedAdvisor) ? "Gestión habilitada" : "Solo lectura";
             var sb = new StringBuilder();
             sb.AppendLine($"*Historial con {state.Name}* (`{targetNumber}`) [{window}]");
             sb.AppendLine($"Estado: {(state.BotActive ? "IA Activa" : "Humano Activo")} | Etapa: {state.Stage}");
+            sb.AppendLine($"Asesor asignado: *{ownerTxt}* ({accessTxt})");
             if (!string.IsNullOrWhiteSpace(state.InternalNotes))
             {
                 var notesPreview = state.InternalNotes.Length > 180 ? state.InternalNotes[^180..] : state.InternalNotes;
@@ -478,6 +522,14 @@ public sealed class AdvisorCommandService(
             if (parts.Length < 3 || string.IsNullOrWhiteSpace(parts[2]))
             {
                 await ReplyAndAuditAsync($"Uso correcto: */r {targetNumber} tu mensaje para el cliente*", success: false, target: targetNumber);
+                return;
+            }
+
+            var state = await conversationStore.GetConversationStateAsync(targetNumber);
+            if (!CanManageContact(advisor, isSupervisor, state.AssignedAdvisor))
+            {
+                var ownerLabel = string.IsNullOrWhiteSpace(state.AssignedAdvisor) ? "Gerencia Comercial" : state.AssignedAdvisor;
+                await ReplyAndAuditAsync($"🚫 Solo lectura: *{state.Name}* (`{targetNumber}`) está asignado a *{ownerLabel}*. Solicita asignación a Gerencia Comercial para responderle.", success: false, target: targetNumber);
                 return;
             }
 
@@ -534,11 +586,23 @@ public sealed class AdvisorCommandService(
         return raw.Trim();
     }
 
-    private static bool CanAccessQuotation(AdvisorProfile advisor, bool isSupervisor, QuotationRecord q)
+    private static bool CanManageContact(AdvisorProfile advisor, bool isSupervisor, string? assignedAdvisor)
     {
         if (isSupervisor) return true;
-        if (string.IsNullOrWhiteSpace(q.AdvisorName)) return true;
-        return NormalizeAdvisorKey(q.AdvisorName) == NormalizeAdvisorKey(advisor.Name);
+        if (string.IsNullOrWhiteSpace(assignedAdvisor)) return false;
+        return NormalizeAdvisorKey(assignedAdvisor) == NormalizeAdvisorKey(advisor.Name);
+    }
+
+    private async Task<bool> CanAccessQuotationAsync(AdvisorProfile advisor, bool isSupervisor, QuotationRecord q)
+    {
+        if (isSupervisor) return true;
+        if (!string.IsNullOrWhiteSpace(q.AdvisorName) &&
+            NormalizeAdvisorKey(q.AdvisorName) == NormalizeAdvisorKey(advisor.Name))
+        {
+            return true;
+        }
+        var contactState = await conversationStore.GetConversationStateAsync(q.CustomerNumber);
+        return CanManageContact(advisor, isSupervisor, contactState.AssignedAdvisor);
     }
 
     private static string FormatIvaShortTag(double ivaRate)

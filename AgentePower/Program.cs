@@ -269,7 +269,7 @@ app.MapPost("/api/proforma/render", (
     if (body.Items == null || body.Items.Count == 0) return Results.BadRequest(new { error = "Se requiere al menos un ítem." });
 
     var safeQuoteNo = new string((body.QuoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
-    var renderNo = string.IsNullOrWhiteSpace(safeQuoteNo) ? "BORRADOR" : safeQuoteNo;
+    var renderNo = string.IsNullOrWhiteSpace(safeQuoteNo) ? "PENDIENTE" : safeQuoteNo;
     var proformaReq = body.ToProformaRequest("pendiente");
     var totals = proformaPdf.CalculateTotals(proformaReq.Items, proformaReq.DiscountPercent, proformaReq.DiscountFixed, proformaReq.IncludeIva, proformaReq.IvaRate);
     var (pdfBytes, _, fileName) = proformaPdf.GeneratePdf(proformaReq, renderNo, totals);
@@ -399,7 +399,7 @@ app.MapGet("/api/proforma/pendientes", async (
     return Results.Ok(new { success = true, data = list });
 })
 .WithName("GetPendingApprovalProformas")
-.WithSummary("Lista las proformas borrador pendientes de aprobación del asesor");
+.WithSummary("Lista las proformas pendientes de aprobación del asesor");
 
 app.MapPost("/api/proforma/{quoteNumber}/aprobar", async (
     HttpRequest req,
@@ -449,7 +449,7 @@ app.MapPost("/api/proforma/{quoteNumber}/aprobar", async (
     });
 })
 .WithName("ApproveProformaAndSend")
-.WithSummary("Aprueba una proforma borrador (con descuento opcional) y la envía al cliente por WhatsApp");
+.WithSummary("Aprueba una proforma pendiente (con descuento opcional) y la envía al cliente por WhatsApp");
 
 app.MapPost("/api/proforma/{quoteNumber}/anular", async (
     HttpRequest req,

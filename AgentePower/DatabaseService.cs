@@ -67,7 +67,8 @@ public record ConversationState(
     double DealValue = 0.0,
     string? LostReason = null,
     DateTime? LastMessageAt = null,
-    DateTime? SettingsUpdatedAt = null
+    DateTime? SettingsUpdatedAt = null,
+    string AssignedAdvisor = ""
 );
 
 public record PendingLeadInfo(
@@ -78,7 +79,8 @@ public record PendingLeadInfo(
     bool BotActive,
     int UnreadCount,
     string LastMessage,
-    string LastMessageAt
+    string LastMessageAt,
+    string AssignedAdvisor = ""
 );
 
 public record AdvisorProfile(
@@ -1509,7 +1511,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     COALESCE(c.DealValue, 0.0),
                     c.LostReason,
                     c.LastMessageAt,
-                    s.UpdatedAt
+                    s.UpdatedAt,
+                    COALESCE(c.AssignedAdvisor, '')
                 FROM (SELECT @CustomerNumber AS Num) base
                 LEFT JOIN Contacts c ON c.CustomerNumber = base.Num
                 LEFT JOIN ConversationSettings s ON s.CustomerNumber = base.Num
@@ -1545,7 +1548,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     DealValue: reader.GetDouble(7),
                     LostReason: reader.IsDBNull(8) ? null : reader.GetString(8),
                     LastMessageAt: lastMessageAt,
-                    SettingsUpdatedAt: settingsUpdatedAt
+                    SettingsUpdatedAt: settingsUpdatedAt,
+                    AssignedAdvisor: reader.IsDBNull(11) ? "" : reader.GetString(11)
                 );
             }
         }
@@ -1637,7 +1641,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     COALESCE(s.BotActive, 1),
                     COALESCE(c.UnreadCount, 0),
                     COALESCE(c.LastMessage, ''),
-                    COALESCE(c.LastMessageAt, '')
+                    COALESCE(c.LastMessageAt, ''),
+                    COALESCE(c.AssignedAdvisor, '')
                 FROM Contacts c
                 LEFT JOIN ConversationSettings s ON c.CustomerNumber = s.CustomerNumber
                 WHERE COALESCE(c.Stage, 'lead') NOT IN ('won', 'lost')
@@ -1661,7 +1666,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     BotActive: reader.GetInt32(4) != 0,
                     UnreadCount: reader.GetInt32(5),
                     LastMessage: reader.GetString(6),
-                    LastMessageAt: reader.GetString(7)
+                    LastMessageAt: reader.GetString(7),
+                    AssignedAdvisor: reader.GetString(8)
                 ));
             }
         }
