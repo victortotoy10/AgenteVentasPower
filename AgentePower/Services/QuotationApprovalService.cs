@@ -155,10 +155,11 @@ public sealed class QuotationApprovalService(
                     ValidityDays: recentOpenDraft.ValidityDays > 0 ? recentOpenDraft.ValidityDays : options.ProformaValidityDays,
                     Version: recentOpenDraft.Version,
                     Origin: "sistema",
+                    IncludeIva: draftIvaRate > 0m,
                     IvaRate: draftIvaRate,
                     ActorType: "ia"
                 );
-                var updatedTotals = proformaService.CalculateTotals(parsedItems, 0.0, 0.0, includeIva: true, ivaRate: draftIvaRate);
+                var updatedTotals = proformaService.CalculateTotals(parsedItems, 0.0, 0.0, includeIva: draftIvaRate > 0m, ivaRate: draftIvaRate);
                 var updatedItemsJson = SerializeItemsJson(parsedItems);
 
                 var updatedOk = await quotationStore.UpdatePendingDraftAsync(
@@ -249,9 +250,15 @@ public sealed class QuotationApprovalService(
         if (string.IsNullOrWhiteSpace(options.AdvisorWhatsAppNumber)) return;
 
         var headerTag = isUpdate ? "Actualizada" : "Nueva";
+        var ivaLabel = totals.IvaRate > 0m
+            ? $"incl. IVA {ProformaPdfService.FormatIvaRate(totals.IvaRate)}%"
+            : "sin IVA (0%)";
+        var ivaSummaryText = totals.IvaRate > 0m
+            ? $"Con IVA ({ProformaPdfService.FormatIvaRate(totals.IvaRate)}%)"
+            : "Sin IVA (0%)";
         var totalLabel = hasUnpricedItems
-            ? $"Subtotal ref.: *${totals.Total:0.00} USD* _({unpricedCount} ítem(s) por cotizar)_"
-            : $"Total PVP ref. (incl. IVA 15%): *${totals.Total:0.00} USD*";
+            ? $"Subtotal ref. ({ivaLabel}): *${totals.Total:0.00} USD* _({unpricedCount} ítem(s) por cotizar)_"
+            : $"Total PVP ref. ({ivaLabel}): *${totals.Total:0.00} USD*";
 
         if (!isUpdate)
         {
@@ -268,8 +275,8 @@ public sealed class QuotationApprovalService(
         {
             var shortItems = string.Join(", ", parsedItems.Take(3).Select(i => $"{i.Name} x {i.Quantity:0.##}"));
             var tplSummary = hasUnpricedItems
-                ? $"Proforma borrador {headerTag.ToLowerInvariant()} #{quoteNumber} ({unpricedCount} item(s) sin precio): {shortItems}. Completa precios y aprueba en CRM."
-                : $"Proforma borrador {headerTag.ToLowerInvariant()} #{quoteNumber} (Total ${totals.Total:0.00} USD): {shortItems}. Aprueba en CRM o responde /aprobar {quoteNumber}";
+                ? $"Proforma borrador {headerTag.ToLowerInvariant()} #{quoteNumber} ({ivaSummaryText}, {unpricedCount} item(s) sin precio): {shortItems}. Completa precios y aprueba en CRM."
+                : $"Proforma borrador {headerTag.ToLowerInvariant()} #{quoteNumber} (Total ${totals.Total:0.00} USD, {ivaLabel}): {shortItems}. Aprueba en CRM o responde /aprobar {quoteNumber} 15% (o 0%)";
 
             var okTpl = await whatsAppClient.SendTemplateAsync(
                 options.AdvisorWhatsAppNumber,
@@ -288,6 +295,7 @@ public sealed class QuotationApprovalService(
             advisorPrompt = $"""
                 📝 *Proforma Sistema {headerTag} #{quoteNumber}*
                 • *Cliente:* {clientName} (`{state.CustomerNumber}`) | *CI/RUC:* {clientRuc} | *Ciudad:* {clientCity}
+                • *IVA configurado:* {ivaSummaryText}
                 • ⚠️ *Incluye {unpricedCount} ítem(s) fuera de catálogo o con precio por definir ($0.00).*
                 {itemsSummary}
 
@@ -298,17 +306,17 @@ public sealed class QuotationApprovalService(
         }
         else
         {
-            var ivaLabel = ProformaPdfService.FormatIvaRate(totals.IvaRate);
             advisorPrompt = $"""
                 📝 *Aprobar Proforma {headerTag} #{quoteNumber}*
                 • *Cliente:* {clientName} (`{state.CustomerNumber}`) | *CI/RUC:* {clientRuc} | *Ciudad:* {clientCity}
-                • *Total PVP:* ${totals.Total:0.00} USD (incl. IVA {ivaLabel}%)
+                • *Total PVP:* ${totals.Total:0.00} USD ({ivaLabel})
                 {itemsSummary}
 
                 *Responde para enviar al cliente o revisa en el CRM:*
-                `/aprobar {quoteNumber}`
-                `/aprobar {quoteNumber} desc 10`
-                `/rechazar {quoteNumber}`
+                `/aprobar {quoteNumber} 15%` (con IVA)
+                `/aprobar {quoteNumber} 0%` (sin IVA)
+                `/aprobar {quoteNumber} 15% desc 10`
+                `/rechazar {quoteNumber} <motivo>`
                 Proformas CRM: {proformasLink}
                 """;
         }
@@ -386,7 +394,8 @@ public sealed class QuotationApprovalService(
         var validityDays = q.ValidityDays > 0 ? Math.Clamp(q.ValidityDays, 1, 90) : options.ProformaValidityDays;
         var validUntilDisplay = DateTime.UtcNow.AddHours(-5).AddDays(validityDays).ToString("dd/MM/yyyy");
         var effectiveIvaRate = Math.Clamp(ivaRate ?? Convert.ToDecimal(q.IvaRate), 0m, 100m);
-        var totals = proformaService.CalculateTotals(items, pct, 0.0, includeIva: true, ivaRate: effectiveIvaRate);
+        var includeIva = effectiveIvaRate > 0m;
+        var totals = proformaService.CalculateTotals(items, pct, 0.0, includeIva: includeIva, ivaRate: effectiveIvaRate);
 
         var req = new ProformaRequest(
             CustomerNumber: q.CustomerNumber,
@@ -397,7 +406,7 @@ public sealed class QuotationApprovalService(
             ClientCity: q.ClientCity,
             DiscountPercent: pct,
             DiscountFixed: 0.0,
-            IncludeIva: true,
+            IncludeIva: includeIva,
             DeliveryNote: deliveryNote,
             Warranty: "12 MESES",
             PaymentTerms: q.PaymentTerms,
@@ -431,11 +440,11 @@ public sealed class QuotationApprovalService(
             return new QuotationActionResult(false, $"ℹ️ La proforma *#{q.QuoteNumber}* ya fue procesada simultáneamente.", totals.Total, StatusCode: 409);
         }
 
-        var ivaLabel = effectiveIvaRate > 0m ? $"incl. IVA {ProformaPdfService.FormatIvaRate(effectiveIvaRate)}%" : "sin IVA";
+        var ivaLabel = includeIva ? $"incl. IVA {ProformaPdfService.FormatIvaRate(effectiveIvaRate)}%" : "sin IVA (0%)";
         var caption = $"📄 *Cotización Power ElectriMK No. {q.QuoteNumber}*\nTotal ({ivaLabel}): *${totals.Total:0.00} USD*\nVigencia: _{validityDays} días (hasta {validUntilDisplay})_.";
         var sent = await whatsAppClient.SendDocumentAsync(q.CustomerNumber, pdfBytes, fileName, caption);
 
-        var histMsg = $"[Proforma PDF #{q.QuoteNumber} aprobada y enviada - Total: ${totals.Total:0.00} USD{(pct > 0 ? $" (Desc. {pct:0.##}%)" : "")}]";
+        var histMsg = $"[Proforma PDF #{q.QuoteNumber} aprobada y enviada - Total: ${totals.Total:0.00} USD ({ivaLabel}){(pct > 0 ? $", Desc. {pct:0.##}%" : "")}]";
         await conversationStore.SaveMessageAsync(
             q.CustomerNumber,
             "agent",
@@ -447,8 +456,8 @@ public sealed class QuotationApprovalService(
         await quotationStore.RecalculateOpenDealValueAsync(q.CustomerNumber);
 
         var advisorResult = sent
-            ? $"✅ Proforma *#{q.QuoteNumber}* aprobada{(pct > 0 ? $" con *{pct:0.##}%* desc." : "")} (Total: *${totals.Total:0.00} USD*, válida hasta {validUntilDisplay}) y enviada a `{q.CustomerNumber}`."
-            : $"⚠️ Proforma *#{q.QuoteNumber}* aprobada en sistema (Total: *${totals.Total:0.00} USD*), pero Meta API no confirmó entrega a `{q.CustomerNumber}`.";
+            ? $"✅ Proforma *#{q.QuoteNumber}* aprobada{(pct > 0 ? $" con *{pct:0.##}%* desc." : "")} (Total: *${totals.Total:0.00} USD*, {ivaLabel}, válida hasta {validUntilDisplay}) y enviada a `{q.CustomerNumber}`."
+            : $"⚠️ Proforma *#{q.QuoteNumber}* aprobada en sistema (Total: *${totals.Total:0.00} USD*, {ivaLabel}), pero Meta API no confirmó entrega a `{q.CustomerNumber}`.";
         return new QuotationActionResult(true, advisorResult, totals.Total, sent ? "sent_to_whatsapp" : "stored_locally");
     }
 
@@ -508,125 +517,6 @@ public sealed class QuotationApprovalService(
         return recent.Any(q => string.Equals(q.Status, "aprobado", StringComparison.OrdinalIgnoreCase))
             ? "negotiation"
             : fallbackStage;
-    }
-
-    public async Task<QuotationActionResult> CloseDealAsync(
-        string customerOrQuote,
-        bool isWon,
-        double? finalAmount = null,
-        string? lostReason = null,
-        bool confirmExpired = false)
-    {
-        var raw = (customerOrQuote ?? string.Empty).Trim();
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return new QuotationActionResult(false, "❌ Indica el número del cliente o número de proforma.");
-        }
-
-        await quotationStore.ExpireOverdueQuotationsAsync();
-
-        var digitsOrCode = new string(raw.Where(char.IsLetterOrDigit).ToArray());
-        var explicitQuote = !string.IsNullOrWhiteSpace(digitsOrCode)
-            ? await quotationStore.GetQuotationByNumberAsync(digitsOrCode)
-            : null;
-
-        string? targetNumber = explicitQuote?.CustomerNumber
-            ?? await conversationStore.ResolveCustomerNumberAsync(raw);
-
-        if (string.IsNullOrWhiteSpace(targetNumber))
-        {
-            return new QuotationActionResult(false, $"❌ No encontré el cliente o proforma `{raw}`.");
-        }
-
-        var state = await conversationStore.GetConversationStateAsync(targetNumber);
-        var recentQuotes = await quotationStore.GetRecentQuotationsForCustomerAsync(targetNumber, limit: 8);
-        var activeOpenQuotes = recentQuotes
-            .Where(q => string.Equals(q.Status, "aprobado", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(q.Status, "pendiente", StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        if (explicitQuote == null && activeOpenQuotes.Count >= 2)
-        {
-            var listTxt = string.Join(" | ", activeOpenQuotes.Select(q => $"`#{q.QuoteNumber}` (${q.TotalAmount:0.00})"));
-            return new QuotationActionResult(
-                false,
-                $"ℹ️ *{state.Name}* tiene *{activeOpenQuotes.Count} proformas activas*: {listTxt}. Indica el número exacto de proforma (ej. `#{activeOpenQuotes[0].QuoteNumber}`).");
-        }
-
-        var targetQuote = explicitQuote ?? activeOpenQuotes.FirstOrDefault() ?? recentQuotes.FirstOrDefault();
-
-        var isExpiredQuote = false;
-        if (targetQuote != null && string.Equals(targetQuote.Status, "anulado", StringComparison.OrdinalIgnoreCase))
-        {
-            var latestHist = await quotationStore.GetLatestStatusHistoryMapAsync([targetQuote.Id]);
-            isExpiredQuote = latestHist.TryGetValue(targetQuote.Id, out var hist) &&
-                             string.Equals(hist.ReasonCode, "expired", StringComparison.OrdinalIgnoreCase);
-        }
-
-        if (isWon && isExpiredQuote && !confirmExpired)
-        {
-            var validUntilTxt = string.IsNullOrWhiteSpace(targetQuote!.ValidUntil) ? "su fecha límite" : targetQuote.ValidUntil;
-            return new QuotationActionResult(
-                false,
-                $"⏰ La proforma *#{targetQuote.QuoteNumber}* venció el *{validUntilTxt}*. Requiere confirmación explícita para cerrar una proforma vencida.",
-                targetQuote.TotalAmount,
-                "expired_requires_confirmation");
-        }
-
-        var effectiveAmount = finalAmount.HasValue && finalAmount.Value >= 0
-            ? finalAmount.Value
-            : (targetQuote != null && targetQuote.TotalAmount > 0 ? targetQuote.TotalAmount : state.DealValue);
-
-        var outcomeStatus = isWon ? "won" : "lost";
-        if (targetQuote != null &&
-            (explicitQuote != null ||
-             string.Equals(targetQuote.Status, "pendiente", StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(targetQuote.Status, "aprobado", StringComparison.OrdinalIgnoreCase) ||
-             isExpiredQuote))
-        {
-            await quotationStore.UpdateQuotationOutcomeAsync(
-                targetQuote.Id,
-                outcomeStatus,
-                effectiveAmount > 0 ? effectiveAmount : null,
-                isWon ? null : lostReason);
-        }
-
-        var remainingOpenQuotes = activeOpenQuotes
-            .Where(q => targetQuote == null || q.Id != targetQuote.Id)
-            .ToList();
-
-        if (remainingOpenQuotes.Count > 0)
-        {
-            await quotationStore.RecalculateOpenDealValueAsync(targetNumber);
-            await conversationStore.SetConversationStateAsync(targetNumber, botActive: false, priority: "high", stage: "negotiation");
-        }
-        else
-        {
-            await conversationStore.UpdateContactOutcomeAsync(
-                targetNumber,
-                outcomeStatus,
-                effectiveAmount > 0 ? effectiveAmount : null,
-                isWon ? null : lostReason);
-            await conversationStore.SetConversationStateAsync(targetNumber, botActive: false, priority: "normal");
-        }
-
-        var quoteLabel = targetQuote != null && !string.IsNullOrWhiteSpace(targetQuote.QuoteNumber)
-            ? $" (Proforma #{targetQuote.QuoteNumber})"
-            : string.Empty;
-
-        var remainingNote = remainingOpenQuotes.Count > 0
-            ? $" Quedan *{remainingOpenQuotes.Count}* proforma(s) abierta(s) en negociación."
-            : string.Empty;
-
-        var expiredNote = isWon && isExpiredQuote && confirmExpired
-            ? " _(proforma vencida confirmada)_"
-            : string.Empty;
-
-        var message = isWon
-            ? $"🏆 *Venta Ganada* registrada para *{state.Name}* (`{targetNumber}`){quoteLabel} por *${effectiveAmount:0.00} USD*{expiredNote}.{remainingNote}"
-            : $"📌 Oportunidad marcada como *Perdida* para *{state.Name}* (`{targetNumber}`){quoteLabel}{(string.IsNullOrWhiteSpace(lostReason) ? "" : $" — Motivo: _{lostReason.Trim()}_")}.{remainingNote}";
-
-        return new QuotationActionResult(true, message, effectiveAmount, outcomeStatus);
     }
 
     public async Task<ProformaResult> CreateAndRenderAsync(ProformaRequest req)

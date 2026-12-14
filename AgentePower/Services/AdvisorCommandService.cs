@@ -69,31 +69,45 @@ public sealed class AdvisorCommandService(
         }
 
         var parts = cleanRaw.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+        var isSupervisor = string.Equals(advisor.Role, "supervisor", StringComparison.OrdinalIgnoreCase);
 
         if (cmd is "/ayuda" or "/menu" or "/help")
         {
-            var roleLabel = string.Equals(advisor.Role, "supervisor", StringComparison.OrdinalIgnoreCase)
+            var roleLabel = isSupervisor
                 ? "Supervisor / Gerencia"
                 : "Asesor Comercial";
+            var scopeLabel = isSupervisor
+                ? "Global (todo el equipo)"
+                : "Tus proformas + borradores sin asignar";
+            var rejectHelp = isSupervisor
+                ? "Anular proforma pendiente o aprobada"
+                : "Descartar borrador pendiente";
+            var supervisionSection = isSupervisor
+                ? """
+
+                *Supervisión*
+                • */pausar <num>* — Silenciar la IA manualmente.
+                • */bot <num> [retomar]* — Devolver control a la IA.
+                """
+                : string.Empty;
+
             var ayuda = $"""
                 *Comandos Power ElectriMK* ({advisor.Name} · _{roleLabel}_)
-                _Tope de descuento:_ *{advisor.MaxDiscountPercent:0.##}%* | _Cola:_ Compartida
+                _Tope de descuento:_ *{advisor.MaxDiscountPercent:0.##}%* | _Alcance:_ {scopeLabel}
 
                 *Consulta*
                 • */pendientes* — Clientes en espera/pausa (con ventana 24h).
                 • */proformas* — Borradores por aprobar + enviadas vigentes.
-                • */ver <num_proforma>* — Detalle de ítems, totales y vigencia.
+                • */ver <num_proforma>* — Detalle de ítems, IVA, totales y vigencia.
                 • */historial <número>* — Últimos 10 mensajes y notas internas.
 
                 *Proformas*
-                • */aprobar <num> [desc %]* — Aprobar y enviar PDF (máx. {advisor.MaxDiscountPercent:0.##}%).
-                • */rechazar <num> [motivo]* — Descartar borrador.
+                • */aprobar <num> <0%|15%> [desc %]* — Aprobar y enviar PDF sin IVA (0%) o con IVA (15%), máx. {advisor.MaxDiscountPercent:0.##}% desc.
+                • */rechazar <num> <motivo>* — {rejectHelp} (*motivo obligatorio*).
 
                 *Control de Chat*
                 • */r <num> <mensaje>* — Responder en chat oficial y pausar IA.
-                • */nota <num> <texto>* — Guardar nota interna para CRM e IA.
-                • */pausar <num>* — Silenciar la IA.
-                • */bot <num> [retomar]* — Devolver control a la IA.
+                • */nota <num> <texto>* — Guardar nota interna para CRM e IA.{supervisionSection}
                 """;
             await ReplyAndAuditAsync(ayuda, success: true);
             return;
@@ -124,12 +138,18 @@ public sealed class AdvisorCommandService(
         if (cmd == "/proformas")
         {
             await quotationStore.ExpireOverdueQuotationsAsync();
-            var pending = await quotationStore.GetPendingApprovalQuotationsAsync(limit: 10);
-            var activeSent = await quotationStore.GetActiveSentQuotationsAsync(limit: 10);
+            var pending = (await quotationStore.GetPendingApprovalQuotationsAsync(limit: 15))
+                .Where(q => CanAccessQuotation(advisor, isSupervisor, q))
+                .Take(10)
+                .ToList();
+            var activeSent = (await quotationStore.GetActiveSentQuotationsAsync(limit: 15))
+                .Where(q => CanAccessQuotation(advisor, isSupervisor, q))
+                .Take(10)
+                .ToList();
 
             if (pending.Count == 0 && activeSent.Count == 0)
             {
-                await ReplyAndAuditAsync("No hay borradores pendientes ni proformas enviadas vigentes en este momento.");
+                await ReplyAndAuditAsync("No hay borradores pendientes ni proformas enviadas vigentes en tu alcance en este momento.");
                 return;
             }
 
@@ -140,8 +160,9 @@ public sealed class AdvisorCommandService(
                 foreach (var q in pending)
                 {
                     var window = await FormatWindowBadgeAsync(q.CustomerNumber);
-                    sb.AppendLine($"• *#{q.QuoteNumber}* — {q.CustomerName} (`{q.CustomerNumber}`) — *${q.TotalAmount:0.00} USD* [{window}]");
-                    sb.AppendLine($"  `/ver {q.QuoteNumber}` | `/aprobar {q.QuoteNumber}` | `/rechazar {q.QuoteNumber}`");
+                    var ivaTag = FormatIvaShortTag(q.IvaRate);
+                    sb.AppendLine($"• *#{q.QuoteNumber}* — {q.CustomerName} (`{q.CustomerNumber}`) — *${q.TotalAmount:0.00} USD* [{ivaTag} | {window}]");
+                    sb.AppendLine($"  `/ver {q.QuoteNumber}` | `/aprobar {q.QuoteNumber} 15%` | `/aprobar {q.QuoteNumber} 0%` | `/rechazar {q.QuoteNumber} <motivo>`");
                 }
             }
             if (activeSent.Count > 0)
@@ -150,8 +171,9 @@ public sealed class AdvisorCommandService(
                 sb.AppendLine("*2) Enviadas vigentes en negociación:*");
                 foreach (var q in activeSent)
                 {
-                    var validTxt = string.IsNullOrWhiteSpace(q.ValidUntil) ? "7d" : q.ValidUntil[..Math.Min(10, q.ValidUntil.Length)];
-                    sb.AppendLine($"• *#{q.QuoteNumber}* — {q.CustomerName} (`{q.CustomerNumber}`) — *${q.TotalAmount:0.00} USD* (vence {validTxt})");
+                    var validTxt = FormatEcuadorDate(q.ValidUntil);
+                    var ivaTag = FormatIvaShortTag(q.IvaRate);
+                    sb.AppendLine($"• *#{q.QuoteNumber}* — {q.CustomerName} (`{q.CustomerNumber}`) — *${q.TotalAmount:0.00} USD* [{ivaTag}] (vence {validTxt})");
                     sb.AppendLine($"  `/ver {q.QuoteNumber}`");
                 }
             }
@@ -175,15 +197,20 @@ public sealed class AdvisorCommandService(
                 await ReplyAndAuditAsync($"❌ No encontré la proforma `{tokens[1]}`.", success: false, quote: quoteNo);
                 return;
             }
+            if (!CanAccessQuotation(advisor, isSupervisor, q))
+            {
+                await ReplyAndAuditAsync($"🚫 La proforma *#{q.QuoteNumber}* está asignada a *{q.AdvisorName}*. Solo ese asesor o Gerencia Comercial puede consultarla.", success: false, target: q.CustomerNumber, quote: q.QuoteNumber);
+                return;
+            }
 
             var window = await FormatWindowBadgeAsync(q.CustomerNumber);
             var sb = new StringBuilder();
-            sb.AppendLine($"📄 *Proforma #{q.QuoteNumber}* (v{q.Version}) — *{q.Status.ToUpperInvariant()}*");
+            sb.AppendLine($"📄 *Proforma #{q.QuoteNumber}* — *{q.Status.ToUpperInvariant()}*");
             sb.AppendLine($"• *Cliente:* {q.CustomerName} (`{q.CustomerNumber}`) [{window}]");
             sb.AppendLine($"• *RUC/CI:* {q.ClientRuc} | *Ciudad:* {q.ClientCity}");
             if (!string.IsNullOrWhiteSpace(q.ValidUntil))
             {
-                sb.AppendLine($"• *Vigencia:* {q.ValidUntil} ({q.ValidityDays} días)");
+                sb.AppendLine($"• *Vigencia:* {FormatEcuadorDate(q.ValidUntil)} ({q.ValidityDays} días)");
             }
             sb.AppendLine("*Ítems:*");
             foreach (var itemLine in ParseItemsSummary(q.ItemsJson))
@@ -191,12 +218,16 @@ public sealed class AdvisorCommandService(
                 sb.AppendLine(itemLine);
             }
             var ivaLabel = ProformaPdfService.FormatIvaRate(Convert.ToDecimal(q.IvaRate));
-            sb.AppendLine($"• *Subtotal:* ${q.Subtotal:0.00} | *Desc:* ${q.Discount:0.00} | *IVA ({ivaLabel}%):* ${q.IvaAmount:0.00}");
+            var ivaLine = q.IvaRate > 0
+                ? $"Con IVA ({ivaLabel}%): ${q.IvaAmount:0.00}"
+                : "Sin IVA (0%)";
+            sb.AppendLine($"• *Subtotal:* ${q.Subtotal:0.00} | *Desc:* ${q.Discount:0.00}");
+            sb.AppendLine($"• *IVA:* {ivaLine}");
             sb.AppendLine($"• *TOTAL:* *${q.TotalAmount:0.00} USD*");
 
             if (string.Equals(q.Status, "pendiente", StringComparison.OrdinalIgnoreCase))
             {
-                sb.AppendLine($"\n`/aprobar {q.QuoteNumber}` | `/aprobar {q.QuoteNumber} desc 10` | `/rechazar {q.QuoteNumber} <motivo>`");
+                sb.AppendLine($"\n`/aprobar {q.QuoteNumber} 15%` | `/aprobar {q.QuoteNumber} 0%` | `/aprobar {q.QuoteNumber} 15% desc 10` | `/rechazar {q.QuoteNumber} <motivo>`");
             }
             else if (string.Equals(q.Status, "aprobado", StringComparison.OrdinalIgnoreCase))
             {
@@ -224,39 +255,81 @@ public sealed class AdvisorCommandService(
         {
             if (tokens.Length < 2)
             {
-                await ReplyAndAuditAsync("Uso: */aprobar <num_proforma>* o */aprobar <num_proforma> desc 10*", success: false);
+                await ReplyAndAuditAsync("Uso: */aprobar <num_proforma> <0%|15%> [desc %]*\nEjemplos:\n• `/aprobar 202612000010 15%`\n• `/aprobar 202612000010 0%`\n• `/aprobar 202612000010 15% desc 10`", success: false);
                 return;
             }
 
             var quoteNo = new string(tokens[1].Where(char.IsLetterOrDigit).ToArray());
+            decimal? parsedIvaRate = null;
             var discountPct = 0.0;
-            if (tokens.Length >= 4 && tokens[2].Equals("desc", StringComparison.OrdinalIgnoreCase))
+            string? parseError = null;
+
+            for (int i = 2; i < tokens.Length; i++)
             {
-                if (!double.TryParse(tokens[3].Replace(',', '.'), NumberStyles.Any, CultureInfo.InvariantCulture, out discountPct))
+                var tok = tokens[i].Trim();
+                if (tok.Equals("desc", StringComparison.OrdinalIgnoreCase))
                 {
-                    await ReplyAndAuditAsync($"Descuento inválido. Usa un porcentaje numérico (máx. *{advisor.MaxDiscountPercent:0.##}%*). Ejemplo: `/aprobar {quoteNo} desc 10`", success: false, quote: quoteNo);
-                    return;
+                    if (i + 1 >= tokens.Length ||
+                        !double.TryParse(tokens[i + 1].TrimEnd('%').Replace(',', '.'), NumberStyles.Any, CultureInfo.InvariantCulture, out discountPct))
+                    {
+                        parseError = $"Descuento inválido. Usa un porcentaje numérico (máx. *{advisor.MaxDiscountPercent:0.##}%*). Ejemplo: `/aprobar {quoteNo} 15% desc 10`";
+                        break;
+                    }
+                    i++;
+                    continue;
                 }
-            }
-            else if (tokens.Length >= 3)
-            {
-                if (!double.TryParse(tokens[2].TrimEnd('%').Replace(',', '.'), NumberStyles.Any, CultureInfo.InvariantCulture, out discountPct))
+
+                var normalizedIvaTok = tok.TrimEnd('%').Replace(',', '.');
+                if (normalizedIvaTok is "0" or "0.0" or "0.00")
                 {
-                    await ReplyAndAuditAsync($"Descuento inválido. Usa un porcentaje numérico (máx. *{advisor.MaxDiscountPercent:0.##}%*). Ejemplo: `/aprobar {quoteNo} desc 10`", success: false, quote: quoteNo);
-                    return;
+                    parsedIvaRate = 0m;
+                    continue;
                 }
+                if (normalizedIvaTok is "15" or "15.0" or "15.00")
+                {
+                    parsedIvaRate = 15m;
+                    continue;
+                }
+
+                parseError = $"Parámetro no válido: `{tok}`.\nDebes indicar *15%* (con IVA) o *0%* (sin IVA), y si aplicas descuento usa `desc <porcentaje>`.\nEjemplo: `/aprobar {quoteNo} 15% desc 10`";
+                break;
             }
 
-            var actorType = string.Equals(advisor.Role, "supervisor", StringComparison.OrdinalIgnoreCase)
-                ? "sales_manager"
-                : "advisor";
+            if (parseError != null)
+            {
+                await ReplyAndAuditAsync(parseError, success: false, quote: quoteNo);
+                return;
+            }
+
+            if (!parsedIvaRate.HasValue)
+            {
+                await ReplyAndAuditAsync(
+                    $"Debes indicar el IVA al aprobar (*15%* con IVA o *0%* sin IVA):\n• `/aprobar {quoteNo} 15%`\n• `/aprobar {quoteNo} 0%`\n• Con descuento: `/aprobar {quoteNo} 15% desc 10`",
+                    success: false,
+                    quote: quoteNo);
+                return;
+            }
+
+            var existingQuote = await quotationStore.GetQuotationByNumberAsync(quoteNo);
+            if (existingQuote != null && !CanAccessQuotation(advisor, isSupervisor, existingQuote))
+            {
+                await ReplyAndAuditAsync(
+                    $"🚫 No puedes aprobar la proforma *#{existingQuote.QuoteNumber}* porque está asignada a *{existingQuote.AdvisorName}*.",
+                    success: false,
+                    target: existingQuote.CustomerNumber,
+                    quote: existingQuote.QuoteNumber);
+                return;
+            }
+
+            var actorType = isSupervisor ? "sales_manager" : "advisor";
             var res = await quotationService.ApproveAndSendAsync(
                 quoteNo,
                 discountPct,
                 maxDiscountPercent: advisor.MaxDiscountPercent,
                 approverName: advisor.Name,
+                ivaRate: parsedIvaRate.Value,
                 actorType: actorType);
-            await ReplyAndAuditAsync(res.Message, success: res.Success, quote: quoteNo);
+            await ReplyAndAuditAsync(res.Message, success: res.Success, target: existingQuote?.CustomerNumber, quote: quoteNo);
             return;
         }
 
@@ -264,23 +337,60 @@ public sealed class AdvisorCommandService(
         {
             if (tokens.Length < 2)
             {
-                await ReplyAndAuditAsync("Uso: */rechazar <num_proforma> [motivo]*", success: false);
+                await ReplyAndAuditAsync("Uso: */rechazar <num_proforma> <motivo>*", success: false);
                 return;
             }
 
             var quoteNo = new string(tokens[1].Where(char.IsLetterOrDigit).ToArray());
-            var reason = tokens.Length >= 3 ? string.Join(' ', tokens.Skip(2)).Trim() : null;
-            var actorType = string.Equals(advisor.Role, "supervisor", StringComparison.OrdinalIgnoreCase)
-                ? "sales_manager"
-                : "advisor";
+            var reason = tokens.Length >= 3 ? string.Join(' ', tokens.Skip(2)).Trim() : string.Empty;
+            if (reason.Length < 3)
+            {
+                await ReplyAndAuditAsync(
+                    $"⚠️ En */rechazar* debes indicar un *motivo obligatorio*.\nEjemplo: `/rechazar {quoteNo} Cliente desistió`",
+                    success: false,
+                    quote: quoteNo);
+                return;
+            }
+
+            var existingQuote = await quotationStore.GetQuotationByNumberAsync(quoteNo);
+            if (existingQuote != null)
+            {
+                if (!CanAccessQuotation(advisor, isSupervisor, existingQuote))
+                {
+                    await ReplyAndAuditAsync(
+                        $"🚫 No puedes anular la proforma *#{existingQuote.QuoteNumber}* porque está asignada a *{existingQuote.AdvisorName}*.",
+                        success: false,
+                        target: existingQuote.CustomerNumber,
+                        quote: existingQuote.QuoteNumber);
+                    return;
+                }
+
+                if (!isSupervisor && !string.Equals(existingQuote.Status, "pendiente", StringComparison.OrdinalIgnoreCase))
+                {
+                    await ReplyAndAuditAsync(
+                        $"🚫 Como Asesor Comercial solo puedes usar */rechazar* en borradores *pendientes*. Para anular una proforma *{existingQuote.Status}*, solicita a Gerencia Comercial o hazlo desde el CRM.",
+                        success: false,
+                        target: existingQuote.CustomerNumber,
+                        quote: existingQuote.QuoteNumber);
+                    return;
+                }
+            }
+
+            var actorType = isSupervisor ? "sales_manager" : "advisor";
             var res = await quotationService.RejectAsync(quoteNo, reason, advisor.Name, actorType);
-            await ReplyAndAuditAsync(res.Message, success: res.Success, quote: quoteNo);
+            await ReplyAndAuditAsync(res.Message, success: res.Success, target: existingQuote?.CustomerNumber, quote: quoteNo);
             return;
         }
 
         if (cmd is not ("/nota" or "/historial" or "/responder" or "/r" or "/pausar" or "/bot" or "/activar"))
         {
             await ReplyAndAuditAsync($"Comando `{cmd}` no reconocido. Envía */ayuda* para ver los comandos disponibles.", success: false);
+            return;
+        }
+
+        if (cmd is "/pausar" or "/bot" or "/activar" && !isSupervisor)
+        {
+            await ReplyAndAuditAsync($"🚫 Solo Gerencia Comercial (supervisor) puede usar *{cmd}*. Para atender al cliente usa */r <num> <mensaje>* (pausa la IA automáticamente).", success: false);
             return;
         }
 
@@ -294,6 +404,13 @@ public sealed class AdvisorCommandService(
         if (string.IsNullOrWhiteSpace(targetNumber))
         {
             await ReplyAndAuditAsync($"No pude identificar el número '{parts[1]}'. Ejemplo: `/historial 0991234567`", success: false, target: parts[1]);
+            return;
+        }
+
+        if (cmd is "/nota" or "/responder" or "/r" or "/pausar" or "/bot" or "/activar" &&
+            !await conversationStore.ContactExistsAsync(targetNumber))
+        {
+            await ReplyAndAuditAsync($"❌ No encontré ningún contacto registrado con el número `{parts[1]}`.", success: false, target: parts[1]);
             return;
         }
 
@@ -312,13 +429,17 @@ public sealed class AdvisorCommandService(
             var combined = string.IsNullOrWhiteSpace(state.InternalNotes)
                 ? stamp
                 : $"{state.InternalNotes.Trim()}\n{stamp}";
-            if (combined.Length > 1200)
+            var truncated = combined.Length > 1200;
+            if (truncated)
             {
                 combined = combined[^1200..];
             }
 
             await conversationStore.SetConversationStateAsync(targetNumber, internalNotes: combined);
-            await ReplyAndAuditAsync($"📝 Nota guardada en el CRM para `{targetNumber}` (visible para el equipo y la IA al reactivar).", success: true, target: targetNumber);
+            var truncNote = truncated
+                ? "\n_(Aviso: se recortaron las notas más antiguas por superar el límite de 1,200 caracteres)._"
+                : string.Empty;
+            await ReplyAndAuditAsync($"📝 Nota guardada en el CRM para `{targetNumber}` (visible para el equipo y la IA al reactivar).{truncNote}", success: true, target: targetNumber);
             return;
         }
 
@@ -365,7 +486,8 @@ public sealed class AdvisorCommandService(
             if (enviado)
             {
                 await conversationStore.SaveMessageAsync(targetNumber, "agent", mensajeParaCliente);
-                await conversationStore.SetConversationStateAsync(targetNumber, botActive: false, priority: "high", stage: "negotiation");
+                await conversationStore.SetConversationStateAsync(targetNumber, botActive: false, priority: "high");
+                await conversationStore.AdvanceStageIfEarlierAsync(targetNumber, "technical_advice");
                 await conversationStore.UpdateContactLastMessageAsync(targetNumber, mensajeParaCliente, resetUnread: true);
                 await ReplyAndAuditAsync($"✅ Enviado a `{targetNumber}` en el mismo chat oficial. IA pausada para ese cliente.", success: true, target: targetNumber);
             }
@@ -401,6 +523,44 @@ public sealed class AdvisorCommandService(
         }
 
         await ReplyAndAuditAsync($"Comando `{cmd}` no reconocido. Envía */ayuda* para ver los comandos disponibles.", success: false, target: targetNumber);
+    }
+
+    private static string NormalizeAdvisorKey(string? name)
+    {
+        var raw = (name ?? string.Empty).Trim().ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        raw = System.Text.RegularExpressions.Regex.Replace(raw, @"\s+", " ");
+        raw = System.Text.RegularExpressions.Regex.Replace(raw, @"^(ing\.?|lcdo\.?|lcda\.?|sr\.?|sra\.?)\s+", "");
+        return raw.Trim();
+    }
+
+    private static bool CanAccessQuotation(AdvisorProfile advisor, bool isSupervisor, QuotationRecord q)
+    {
+        if (isSupervisor) return true;
+        if (string.IsNullOrWhiteSpace(q.AdvisorName)) return true;
+        return NormalizeAdvisorKey(q.AdvisorName) == NormalizeAdvisorKey(advisor.Name);
+    }
+
+    private static string FormatIvaShortTag(double ivaRate)
+    {
+        var dec = Convert.ToDecimal(ivaRate);
+        return dec > 0m ? $"IVA {ProformaPdfService.FormatIvaRate(dec)}%" : "Sin IVA";
+    }
+
+    private static string FormatEcuadorDate(string? rawDate)
+    {
+        if (string.IsNullOrWhiteSpace(rawDate)) return "—";
+        var trimmed = rawDate.Trim();
+        if (trimmed.Length == 10 &&
+            DateTime.TryParseExact(trimmed, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var exactDate))
+        {
+            return exactDate.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture);
+        }
+        if (DateTime.TryParse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var utcDt))
+        {
+            return utcDt.AddHours(-5).ToString("dd/MM/yyyy", CultureInfo.InvariantCulture);
+        }
+        return trimmed[..Math.Min(10, trimmed.Length)];
     }
 
     private async Task<string> FormatWindowBadgeAsync(string customerNumber)

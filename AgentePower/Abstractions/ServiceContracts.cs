@@ -35,6 +35,7 @@ public interface IConversationStore
         bool markNotified = false);
     Task<List<PendingLeadInfo>> GetPendingHandoffLeadsAsync(int limit = 10);
     Task<string?> ResolveCustomerNumberAsync(string inputNumber);
+    Task<bool> ContactExistsAsync(string customerNumber);
     Task<List<string>> GetInactiveBotSessionsAsync(int inactivityMinutes, string? excludeNumber = null);
     Task MarkInactivityNudgeSentAsync(string customerNumber);
     Task<DateTime?> GetLastCustomerMessageAtAsync(string customerNumber);
@@ -125,7 +126,6 @@ public interface IQuotationStore
         double totalAmount,
         string deliveryNote,
         double? ivaRate = null);
-    Task UpdateQuotationOutcomeAsync(int quotationId, string newStatus, double? totalAmount = null, string? lostReason = null);
     Task<int> ExpireOverdueQuotationsAsync();
     Task<double> RecalculateOpenDealValueAsync(string customerNumber);
 }

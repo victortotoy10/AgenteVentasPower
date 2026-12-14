@@ -1640,9 +1640,12 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     COALESCE(c.LastMessageAt, '')
                 FROM Contacts c
                 LEFT JOIN ConversationSettings s ON c.CustomerNumber = s.CustomerNumber
-                WHERE COALESCE(s.BotActive, 1) = 0
-                   OR c.Stage IN ('quote_requested', 'negotiation')
-                   OR COALESCE(s.Priority, 'normal') IN ('high', 'urgent')
+                WHERE COALESCE(c.Stage, 'lead') NOT IN ('won', 'lost')
+                  AND (
+                      COALESCE(s.BotActive, 1) = 0
+                      OR c.Stage IN ('quote_requested', 'negotiation')
+                      OR COALESCE(s.Priority, 'normal') IN ('high', 'urgent')
+                  )
                 ORDER BY COALESCE(s.BotActive, 1) ASC, c.LastMessageAt DESC
                 LIMIT @Limit;
             """;
@@ -1721,6 +1724,28 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         if (digits.StartsWith("0") && digits.Length == 10) return "593" + digits[1..];
         if (digits.Length == 9 && digits.StartsWith("9")) return "593" + digits;
         return digits;
+    }
+
+    /// <summary>
+    /// Verifica si un CustomerNumber existe en la tabla Contacts.
+    /// </summary>
+    public async Task<bool> ContactExistsAsync(string customerNumber)
+    {
+        if (string.IsNullOrWhiteSpace(customerNumber)) return false;
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT 1 FROM Contacts WHERE CustomerNumber = @Num LIMIT 1;";
+            cmd.Parameters.AddWithValue("@Num", customerNumber);
+            var obj = await cmd.ExecuteScalarAsync();
+            return obj != null && obj != DBNull.Value;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO CONTACT EXISTS] {ex.Message}");
+            return false;
+        }
     }
 
     /// <summary>
@@ -3021,35 +3046,6 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     }
 
     /// <summary>
-    /// Actualiza el resultado final de una proforma (won/lost), fecha de cierre, monto y motivo opcional.
-    /// </summary>
-    public async Task UpdateQuotationOutcomeAsync(int quotationId, string newStatus, double? totalAmount = null, string? lostReason = null)
-    {
-        try
-        {
-            await using var connection = await OpenConnectionAsync();
-            await using var cmd = connection.CreateCommand();
-            cmd.CommandText = """
-                UPDATE Quotations
-                SET Status = @Status,
-                    TotalAmount = COALESCE(@TotalAmount, TotalAmount),
-                    LostReason = CASE WHEN @Status = 'lost' THEN COALESCE(@LostReason, LostReason) ELSE NULL END,
-                    ClosedAt = CURRENT_TIMESTAMP
-                WHERE Id = @Id;
-            """;
-            cmd.Parameters.AddWithValue("@Id", quotationId);
-            cmd.Parameters.AddWithValue("@Status", newStatus);
-            cmd.Parameters.AddWithValue("@TotalAmount", totalAmount.HasValue ? totalAmount.Value : DBNull.Value);
-            cmd.Parameters.AddWithValue("@LostReason", string.IsNullOrWhiteSpace(lostReason) ? DBNull.Value : lostReason.Trim());
-            await cmd.ExecuteNonQueryAsync();
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[ERROR QUOTATION OUTCOME] {ex.Message}");
-        }
-    }
-
-    /// <summary>
     /// Actualiza etapa, monto y cierre (ClosedAt / LostReason) de un contacto en el embudo.
     /// </summary>
     public async Task UpdateContactOutcomeAsync(string customerNumber, string stage, double? dealValue = null, string? lostReason = null)
@@ -3179,13 +3175,16 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             cmd.CommandText = """
                 SELECT PhoneNumber, Name, COALESCE(Role, 'advisor'), COALESCE(MaxDiscountPercent, 20.0), COALESCE(IsActive, 1)
                 FROM Advisors
-                WHERE PhoneNumber = @Phone AND COALESCE(IsActive, 1) = 1
+                WHERE PhoneNumber = @Phone
                 LIMIT 1;
             """;
             cmd.Parameters.AddWithValue("@Phone", norm);
             await using var reader = await cmd.ExecuteReaderAsync();
             if (await reader.ReadAsync())
             {
+                var isActive = reader.GetInt32(4) != 0;
+                if (!isActive) return null;
+
                 var dbRole = reader.GetString(2);
                 var dbMax = reader.GetDouble(3);
                 if (supervisors.Contains(norm) && !string.Equals(dbRole, "supervisor", StringComparison.OrdinalIgnoreCase))
@@ -3198,7 +3197,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     Name: reader.GetString(1),
                     Role: dbRole,
                     MaxDiscountPercent: dbMax,
-                    IsActive: reader.GetInt32(4) != 0);
+                    IsActive: true);
             }
         }
         catch (Exception ex)
