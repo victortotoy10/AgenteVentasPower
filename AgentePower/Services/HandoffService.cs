@@ -159,7 +159,6 @@ public sealed class HandoffService(
 
         var estadoTxt = isPaused ? "IA PAUSADA (esperando asesor)" : "IA recopilando datos finales";
         var headerIcon = isClosingSignal ? "💰 *Posible Cierre de Venta — Power ElectriMK*" : "🔔 *Traspaso a Asesoría — Power ElectriMK*";
-        var closingShortcut = isClosingSignal ? $"\n`/ganada {state.CustomerNumber}` (confirmar venta)" : string.Empty;
         var textoAlerta = $"""
             {headerIcon}
             • *Cliente:* {state.Name} (`{state.CustomerNumber}`)
@@ -170,7 +169,7 @@ public sealed class HandoffService(
 
             Comandos rápidos desde aquí:
             `/historial {state.CustomerNumber}`
-            `/r {state.CustomerNumber} Hola, le saluda la Ing. Kely Pacalla...`{closingShortcut}
+            `/r {state.CustomerNumber} Hola, le saluda la Ing. Kely Pacalla...`
             """;
 
         await whatsAppClient.SendTextAsync(options.AdvisorWhatsAppNumber, textoAlerta);

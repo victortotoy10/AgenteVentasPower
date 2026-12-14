@@ -85,11 +85,9 @@ public sealed class AdvisorCommandService(
                 • */ver <num_proforma>* — Detalle de ítems, totales y vigencia.
                 • */historial <número>* — Últimos 10 mensajes y notas internas.
 
-                *Proformas y Cierre*
+                *Proformas*
                 • */aprobar <num> [desc %]* — Aprobar y enviar PDF (máx. {advisor.MaxDiscountPercent:0.##}%).
                 • */rechazar <num> [motivo]* — Descartar borrador.
-                • */ganada <num> [monto] [confirmar]* — Cerrar venta (pide `confirmar` si venció).
-                • */perdida <num> <motivo>* — Cerrar perdida (*motivo obligatorio*).
 
                 *Control de Chat*
                 • */r <num> <mensaje>* — Responder en chat oficial y pausar IA.
@@ -154,7 +152,7 @@ public sealed class AdvisorCommandService(
                 {
                     var validTxt = string.IsNullOrWhiteSpace(q.ValidUntil) ? "7d" : q.ValidUntil[..Math.Min(10, q.ValidUntil.Length)];
                     sb.AppendLine($"• *#{q.QuoteNumber}* — {q.CustomerName} (`{q.CustomerNumber}`) — *${q.TotalAmount:0.00} USD* (vence {validTxt})");
-                    sb.AppendLine($"  `/ver {q.QuoteNumber}` | `/ganada {q.QuoteNumber}` | `/perdida {q.QuoteNumber} <motivo>`");
+                    sb.AppendLine($"  `/ver {q.QuoteNumber}`");
                 }
             }
             await ReplyAndAuditAsync(sb.ToString().TrimEnd());
@@ -202,7 +200,7 @@ public sealed class AdvisorCommandService(
             }
             else if (string.Equals(q.Status, "aprobado", StringComparison.OrdinalIgnoreCase))
             {
-                sb.AppendLine($"\n`/ganada {q.QuoteNumber}` | `/perdida {q.QuoteNumber} <motivo>`");
+                sb.AppendLine("\n✅ _Enviada vigente._ Para emitir una nueva versión o anularla, gestiona desde el CRM.");
             }
             else if (string.Equals(q.Status, "anulado", StringComparison.OrdinalIgnoreCase))
             {
@@ -210,7 +208,7 @@ public sealed class AdvisorCommandService(
                 var reasonCode = histMap.TryGetValue(q.Id, out var hist) ? hist.ReasonCode : null;
                 if (string.Equals(reasonCode, "expired", StringComparison.OrdinalIgnoreCase))
                 {
-                    sb.AppendLine($"\n⏰ _Vencida._ Si ya pagó: `/ganada {q.QuoteNumber} confirmar` (o reemite desde CRM).");
+                    sb.AppendLine("\n⏰ _Vencida._ Reemite una nueva versión desde el CRM si el cliente desea continuar.");
                 }
                 else
                 {
@@ -280,56 +278,9 @@ public sealed class AdvisorCommandService(
             return;
         }
 
-        if (cmd is "/ganada" or "/won")
+        if (cmd is not ("/nota" or "/historial" or "/responder" or "/r" or "/pausar" or "/bot" or "/activar"))
         {
-            if (tokens.Length < 2)
-            {
-                await ReplyAndAuditAsync("Uso: */ganada <num_cliente_o_proforma> [monto] [confirmar]*", success: false);
-                return;
-            }
-
-            double? customAmount = null;
-            bool confirmExpired = false;
-            foreach (var tok in tokens.Skip(2))
-            {
-                if (tok.Equals("confirmar", StringComparison.OrdinalIgnoreCase) ||
-                    tok.Equals("confirm", StringComparison.OrdinalIgnoreCase) ||
-                    tok.Equals("forzar", StringComparison.OrdinalIgnoreCase))
-                {
-                    confirmExpired = true;
-                }
-                else if (double.TryParse(tok.Replace(',', '.'), NumberStyles.Any, CultureInfo.InvariantCulture, out var parsedVal) &&
-                         parsedVal >= 0)
-                {
-                    customAmount = parsedVal;
-                }
-            }
-
-            var res = await quotationService.CloseDealAsync(tokens[1], isWon: true, finalAmount: customAmount, confirmExpired: confirmExpired);
-            await ReplyAndAuditAsync(res.Message, success: res.Success, quote: tokens[1]);
-            return;
-        }
-
-        if (cmd is "/perdida" or "/lost")
-        {
-            if (tokens.Length < 2)
-            {
-                await ReplyAndAuditAsync("Uso: */perdida <num_cliente_o_proforma> <motivo>*", success: false);
-                return;
-            }
-
-            var reason = tokens.Length >= 3 ? string.Join(' ', tokens.Skip(2)).Trim() : string.Empty;
-            if (reason.Length < 3)
-            {
-                await ReplyAndAuditAsync(
-                    $"⚠️ En */perdida* debes especificar un *motivo obligatorio*.\nEjemplo: `/perdida {tokens[1]} Precio fuera de presupuesto` o `/perdida {tokens[1]} Sin respuesta`",
-                    success: false,
-                    quote: tokens[1]);
-                return;
-            }
-
-            var res = await quotationService.CloseDealAsync(tokens[1], isWon: false, lostReason: reason);
-            await ReplyAndAuditAsync(res.Message, success: res.Success, quote: tokens[1]);
+            await ReplyAndAuditAsync($"Comando `{cmd}` no reconocido. Envía */ayuda* para ver los comandos disponibles.", success: false);
             return;
         }
 

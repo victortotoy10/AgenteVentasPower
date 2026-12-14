@@ -548,10 +548,9 @@ public sealed class QuotationApprovalService(
         if (explicitQuote == null && activeOpenQuotes.Count >= 2)
         {
             var listTxt = string.Join(" | ", activeOpenQuotes.Select(q => $"`#{q.QuoteNumber}` (${q.TotalAmount:0.00})"));
-            var cmdExample = isWon ? $"/ganada {activeOpenQuotes[0].QuoteNumber}" : $"/perdida {activeOpenQuotes[0].QuoteNumber}";
             return new QuotationActionResult(
                 false,
-                $"ℹ️ *{state.Name}* tiene *{activeOpenQuotes.Count} proformas activas*: {listTxt}. Indica el número exacto de proforma (ej. `{cmdExample}`).");
+                $"ℹ️ *{state.Name}* tiene *{activeOpenQuotes.Count} proformas activas*: {listTxt}. Indica el número exacto de proforma (ej. `#{activeOpenQuotes[0].QuoteNumber}`).");
         }
 
         var targetQuote = explicitQuote ?? activeOpenQuotes.FirstOrDefault() ?? recentQuotes.FirstOrDefault();
@@ -569,7 +568,7 @@ public sealed class QuotationApprovalService(
             var validUntilTxt = string.IsNullOrWhiteSpace(targetQuote!.ValidUntil) ? "su fecha límite" : targetQuote.ValidUntil;
             return new QuotationActionResult(
                 false,
-                $"⏰ La proforma *#{targetQuote.QuoteNumber}* venció el *{validUntilTxt}*.\nSi el cliente pagó con autorización previa, confirma explícitamente con:\n`/ganada {targetQuote.QuoteNumber} confirmar`",
+                $"⏰ La proforma *#{targetQuote.QuoteNumber}* venció el *{validUntilTxt}*. Requiere confirmación explícita para cerrar una proforma vencida.",
                 targetQuote.TotalAmount,
                 "expired_requires_confirmation");
         }
