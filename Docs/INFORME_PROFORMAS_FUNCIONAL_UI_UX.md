@@ -18,9 +18,9 @@ El módulo de **Proformas** gestiona el ciclo completo de cotizaciones comercial
 2. **Tabla plana (`1 fila = 1 proforma`) y relaciones de versión:**
    - `GET /api/proforma` devuelve cada proforma como una fila independiente, eliminando el encadenamiento padre/sub-filas expandibles y eliminando los separadores diarios.
    - Cada fila muestra siempre su fecha de creación en la columna `CREADA` y enlaza su trazabilidad mediante `supersedesQuoteNumber` (*`Reemplaza a #...`*) y `supersededByQuoteNumber` (*`Reemplazada por #...`*), derivados directamente vía `JOIN` sobre `ParentQuoteId`.
-3. **Propiedad comercial (visibilidad global del bot vs. control solo en clientes asignados):**
-   - **Gerente Comercial (`sales_manager` / `supervisor`):** visibilidad y gestión global sobre todos los contactos, proformas y comandos. Único rol que asigna o reasigna clientes (`Contacts.AssignedAdvisor`) y que puede usar `/pausar` y `/bot` por WhatsApp o anular proformas ya aprobadas desde WhatsApp.
-   - **Asesor Comercial (`advisor`):** puede **visualizar en modo solo lectura** todos los contactos que escriben al bot (`Todos (Bot)` en Bandeja, tarjetas en `/pipeline`, `/pendientes` y `/historial` en WhatsApp), pero **solo puede gestionar** (enviar mensajes/archivos, editar ficha o etapa, crear/editar/aprobar/anular proformas, `/r`, `/nota`, `/aprobar`, `/rechazar`) **los clientes que Gerencia le haya asignado** (`403 Forbidden` en APIs y controles bloqueados en UI/WhatsApp para clientes no asignados).
+3. **Propiedad comercial estricta (aislamiento total de clientes no asignados):**
+   - **Gerente Comercial (`sales_manager` / `supervisor`):** visibilidad y gestión global sobre todos los contactos, chats, archivos multimedia, embudo, proformas y comandos. Único rol que asigna o reasigna clientes (`Contacts.AssignedAdvisor`), simula mensajes (`/api/whatsapp/simulate`) y puede usar `/pausar` y `/bot` por WhatsApp o anular proformas aprobadas desde WhatsApp.
+   - **Asesor Comercial (`advisor`):** aislamiento estricto (**cero acceso de lectura ni escritura** a clientes no asignados). Tanto el CRM (`/`, `/pipeline`, `/proformas`, `/proformas/[quoteNumber]`, `/proformas/nueva`, `/api/conversations*`, `/api/pipeline`, `/api/proforma*`, `/api/media/*`, `catalog/actions.ts`) como WhatsApp (`/pendientes`, `/proformas`, `/ver`, `/historial`, `/aprobar`, `/rechazar`, `/r`, `/nota`) filtran y bloquean (`403 Forbidden`) cualquier cliente cuyo `Contacts.AssignedAdvisor` no corresponda al asesor autenticado. Sin asignación previa por Gerencia Comercial, el asesor ve `0` clientes y `0` proformas.
 4. **Modern Web Guidance (estándares nativos del navegador):**
    - Menús `ESTADO`, `ASESOR` y `Desde – Hasta` implementados con `popover="auto"` + Invoker Commands (`commandfor` / `command="toggle-popover"`, fallback `popoverTarget`), `focusgroup="menu nomemory"`, `role="menuitemradio"` y CSS Anchor Positioning (`position-area`, `@starting-style`, `@supports not` fallbacks).
    - Tooltips declarativos de cabecera (`HeaderTooltip`) implementados con `popover="hint"` + `interestfor` (`OPEN_DELAY_MS = 180`, `CLOSE_DELAY_MS = 100`) y fallback automático.
@@ -99,10 +99,11 @@ De esta forma, una proforma cuya vigencia cae el día `D` permanece válida hast
 
 | Capacidad / Recurso | `sales_manager` / `supervisor` (Gerente Comercial) | `advisor` (Asesor Comercial) |
 | :--- | :--- | :--- |
-| **Ver clientes que escriben al bot** (`/`, `/pipeline`, `/pendientes`, `/historial`) | Todos | Todos (**etiquetados con `Solo lectura`** si no están asignados a él; pestaña `Mis asignados` por defecto en Bandeja) |
+| **Ver y gestionar clientes / chats / adjuntos** (`/`, `/pipeline`, `/api/media/*`, `/pendientes`, `/historial`) | Todos | **Únicamente clientes asignados por Gerencia** (`0` acceso a chats/cards/archivos de otros asesores o de Gerencia; `403 Forbidden` en endpoints directos) |
+| **Simular mensajes WhatsApp** (`/api/whatsapp/simulate`) | Exclusivo | Denegado (`403` y oculto en menú) |
 | **Enviar mensajes / adjuntos, pausar o reactivar IA** | Todos | **Solo clientes asignados por Gerencia** (`403` / bloqueo en CRM y `/r`, `/nota`) |
 | **Reasignar `Contacts.AssignedAdvisor`** | Exclusivo (`PATCH /api/conversations/[number]`) | Denegado (`403`) |
-| **Bandeja `/proformas` (`GET /api/proforma`)** | Todas las proformas del equipo | Proformas de sus clientes asignados o emitidas a su nombre |
+| **Bandeja y detalle `/proformas`** (`GET /api/proforma*`, SSR) | Todas las proformas del equipo | **Solo proformas de sus clientes asignados** (`403` y card de acceso restringido fuera de asignación) |
 | **Crear / editar / enviar / anular proformas** | Todas | **Solo de clientes asignados por Gerencia** (`403` si el cliente pertenece a otro asesor) |
 | **WhatsApp `/pausar` y `/bot` (`/activar`)** | Exclusivo | Denegado (para responder manualmente usa `/r`, que pausa la IA en sus clientes asignados) |
 | **WhatsApp `/rechazar <num> <motivo>`** | `pendiente` y `aprobado` de todo el equipo (**motivo obligatorio**) | Solo `pendiente` de clientes asignados (**motivo obligatorio**) |

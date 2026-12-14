@@ -78,7 +78,7 @@ public sealed class AdvisorCommandService(
                 : "Asesor Comercial";
             var scopeLabel = isSupervisor
                 ? "Global (todo el equipo)"
-                : "Gestión solo en clientes asignados por Gerencia (demás en solo lectura)";
+                : "Solo clientes y proformas asignados por Gerencia";
             var rejectHelp = isSupervisor
                 ? "Anular proforma pendiente o aprobada"
                 : "Descartar proforma pendiente asignada";
@@ -115,10 +115,16 @@ public sealed class AdvisorCommandService(
 
         if (cmd == "/pendientes")
         {
-            var leads = await conversationStore.GetPendingHandoffLeadsAsync(10);
+            var rawLeads = await conversationStore.GetPendingHandoffLeadsAsync(isSupervisor ? 10 : 30);
+            var leads = isSupervisor
+                ? rawLeads
+                : rawLeads.Where(l => CanManageContact(advisor, isSupervisor, l.AssignedAdvisor)).Take(10).ToList();
             if (leads.Count == 0)
             {
-                await ReplyAndAuditAsync("No hay conversaciones pendientes de asesor humano en este momento.");
+                var emptyMsg = isSupervisor
+                    ? "No hay conversaciones pendientes de asesor humano en este momento."
+                    : "No tienes clientes asignados pendientes en este momento.";
+                await ReplyAndAuditAsync(emptyMsg);
                 return;
             }
 
@@ -127,13 +133,11 @@ public sealed class AdvisorCommandService(
             {
                 var estado = l.BotActive ? "IA recopilando" : "HUMANO ACTIVO";
                 var window = await FormatWindowBadgeAsync(l.CustomerNumber);
-                var ownershipBadge = isSupervisor
-                    ? (string.IsNullOrWhiteSpace(l.AssignedAdvisor) ? "" : $" | {l.AssignedAdvisor}")
-                    : (CanManageContact(advisor, isSupervisor, l.AssignedAdvisor)
-                        ? " | Asignado a ti"
-                        : $" | Solo lectura: {(string.IsNullOrWhiteSpace(l.AssignedAdvisor) ? "Gerencia" : l.AssignedAdvisor)}");
+                var advisorTag = isSupervisor && !string.IsNullOrWhiteSpace(l.AssignedAdvisor)
+                    ? $" | {l.AssignedAdvisor}"
+                    : string.Empty;
                 var preview = l.LastMessage.Length > 55 ? l.LastMessage[..52] + "..." : l.LastMessage;
-                sb.AppendLine($"• *{l.Name}* (`{l.CustomerNumber}`) [{estado} | {window}{ownershipBadge}]");
+                sb.AppendLine($"• *{l.Name}* (`{l.CustomerNumber}`) [{estado} | {window}{advisorTag}]");
                 sb.AppendLine($"  _{preview}_");
             }
             await ReplyAndAuditAsync(sb.ToString().TrimEnd());
@@ -486,8 +490,13 @@ public sealed class AdvisorCommandService(
 
         if (cmd == "/historial")
         {
-            var hist = await conversationStore.GetRecentHistoryAsync(targetNumber, limit: 10);
             var state = await conversationStore.GetConversationStateAsync(targetNumber);
+            if (!CanManageContact(advisor, isSupervisor, state.AssignedAdvisor))
+            {
+                await ReplyAndAuditAsync("🚫 Acceso denegado: este cliente no está asignado a tu usuario. Solicita asignación a Gerencia Comercial.", success: false, target: targetNumber);
+                return;
+            }
+            var hist = await conversationStore.GetRecentHistoryAsync(targetNumber, limit: 10);
             if (hist.Count == 0)
             {
                 await ReplyAndAuditAsync($"No hay historial registrado para `{targetNumber}`.", success: false, target: targetNumber);
