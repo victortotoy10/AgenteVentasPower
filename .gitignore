@@ -528,3 +528,8 @@ Word/
 # Local ignored reports and scratch specs
 .ignore/
 .agents/skills.json
+
+# Internal ERP Excel spreadsheets (may contain costs/stock)
+Productos.xls
+*.xls
+*.xlsx
