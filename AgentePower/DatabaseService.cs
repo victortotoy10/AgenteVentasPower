@@ -914,7 +914,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     }
 
     /// <summary>
-    /// Busca producto por código exacto con respaldo quitando prefijo PEMK-.
+    /// Busca producto por código exacto soportando búsqueda con o sin prefijo PEMK-.
     /// </summary>
     public async Task<ProductRecord?> GetProductByCodeAsync(string code)
     {
@@ -922,10 +922,18 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         if (hit != null) return hit;
 
         var clean = (code ?? "").Trim().ToUpperInvariant();
-        if (clean.StartsWith("PEMK-") && clean.Length > 5)
+        if (string.IsNullOrEmpty(clean)) return null;
+
+        if (!clean.StartsWith("PEMK-", StringComparison.Ordinal))
+        {
+            var withPrefix = await GetProductByExactCodeAsync($"PEMK-{clean}");
+            if (withPrefix != null) return withPrefix;
+        }
+        else if (clean.Length > 5)
         {
             return await GetProductByExactCodeAsync(clean[5..]);
         }
+
         return null;
     }
 
@@ -943,10 +951,10 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
         var cleanQuery = query.Trim();
 
-        // 1. Paso rápido: Si la consulta es una palabra corta que parece un código exacto (ej: EZ9F34225, LC1D18M7)
+        // 1. Paso rápido: Si la consulta es una palabra corta que parece un código exacto (ej: EZ9F34225, PEMK-GRP-045)
         if (cleanQuery.Length >= 4 && !cleanQuery.Contains(' '))
         {
-            var exactMatch = await GetProductByExactCodeAsync(cleanQuery);
+            var exactMatch = await GetProductByCodeAsync(cleanQuery);
             if (exactMatch != null)
             {
                 results.Add(exactMatch);
