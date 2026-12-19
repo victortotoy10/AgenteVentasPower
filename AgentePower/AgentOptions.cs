@@ -82,6 +82,9 @@ public sealed class AgentOptions
         return set;
     }
     public string AdvisorTemplateLang { get; } = (Environment.GetEnvironmentVariable("ADVISOR_TEMPLATE_LANG") ?? "es").Trim();
+    // Mantener vacío por defecto hasta contar con aprobación oficial de Meta (ej. pemk_proforma_lista_v1).
+    public string ClientProformaTemplateName { get; } = (Environment.GetEnvironmentVariable("CLIENT_PROFORMA_TEMPLATE_NAME") ?? "").Trim();
+    public string ClientProformaTemplateLang { get; } = (Environment.GetEnvironmentVariable("CLIENT_PROFORMA_TEMPLATE_LANG") ?? "es").Trim();
     public string CrmBaseUrl { get; } = (Environment.GetEnvironmentVariable("CRM_BASE_URL") ?? "https://crm.powerelectrimk.com").TrimEnd('/');
     public string InternalApiKey { get; } = Environment.GetEnvironmentVariable("INTERNAL_API_KEY") ?? "";
 

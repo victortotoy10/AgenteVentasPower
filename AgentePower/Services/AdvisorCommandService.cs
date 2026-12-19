@@ -469,7 +469,7 @@ public sealed class AdvisorCommandService(
                 await ReplyAndAuditAsync($"🚫 Solo lectura: *{state.Name}* está asignado a *{ownerLabel}*. Solicita asignación a Gerencia Comercial para guardar notas.", success: false, target: targetNumber);
                 return;
             }
-            var ecTime = DateTime.UtcNow.AddHours(-5).ToString("dd/MM HH:mm", CultureInfo.InvariantCulture);
+            var ecTime = EcuadorTime.FormatDateTime(DateTime.UtcNow);
             var stamp = $"[{ecTime} {advisor.Name}]: {noteBody}";
             var combined = string.IsNullOrWhiteSpace(state.InternalNotes)
                 ? stamp
@@ -631,7 +631,7 @@ public sealed class AdvisorCommandService(
         }
         if (DateTime.TryParse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var utcDt))
         {
-            return utcDt.AddHours(-5).ToString("dd/MM/yyyy", CultureInfo.InvariantCulture);
+            return EcuadorTime.FormatDate(utcDt);
         }
         return trimmed[..Math.Min(10, trimmed.Length)];
     }

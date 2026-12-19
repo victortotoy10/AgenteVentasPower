@@ -392,7 +392,7 @@ public sealed class QuotationApprovalService(
         var effectiveActorType = DatabaseService.NormalizeActorType(actorType);
         var deliveryNote = string.IsNullOrWhiteSpace(customDeliveryNote) ? "TIEMPO DE ENTREGA INMEDIATO" : customDeliveryNote.Trim();
         var validityDays = q.ValidityDays > 0 ? Math.Clamp(q.ValidityDays, 1, 90) : options.ProformaValidityDays;
-        var validUntilDisplay = DateTime.UtcNow.AddHours(-5).AddDays(validityDays).ToString("dd/MM/yyyy");
+        var validUntilDisplay = EcuadorTime.NowEcuador.AddDays(validityDays).ToString("dd/MM/yyyy");
         var effectiveIvaRate = Math.Clamp(ivaRate ?? Convert.ToDecimal(q.IvaRate), 0m, 100m);
         var includeIva = effectiveIvaRate > 0m;
         var totals = proformaService.CalculateTotals(items, pct, 0.0, includeIva: includeIva, ivaRate: effectiveIvaRate);

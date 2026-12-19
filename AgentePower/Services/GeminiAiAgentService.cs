@@ -693,7 +693,7 @@ public sealed class GeminiAiAgentService(
         string? mediaMimeType,
         string canaryToken)
     {
-        var ecuadorHour = DateTime.UtcNow.AddHours(-5).Hour;
+        var ecuadorHour = EcuadorTime.NowEcuador.Hour;
         var saludoHorario = ecuadorHour is >= 5 and < 12
             ? "Buenos días"
             : (ecuadorHour is >= 12 and < 19 ? "Buenas tardes" : "Buenas noches");

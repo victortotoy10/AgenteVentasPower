@@ -75,7 +75,7 @@ public sealed class LocalMediaStorageService : IMediaStorageService
                 cleanMime = GetContentTypeFromExtension(ext);
             }
 
-            var folder = DateTime.UtcNow.AddHours(-5).ToString("yyyyMM");
+            var folder = EcuadorTime.FormatYearMonth(DateTime.UtcNow);
             var mediaDir = Path.Combine(AppContext.BaseDirectory, "media", folder);
             Directory.CreateDirectory(mediaDir);
 

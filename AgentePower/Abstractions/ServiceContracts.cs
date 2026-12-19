@@ -135,6 +135,7 @@ public interface IWhatsAppClient
     Task<(byte[]? Bytes, string? MimeType)> DownloadMediaAsync(string mediaId);
     Task<bool> SendTextAsync(string recipientPhone, string text);
     Task<bool> SendTemplateAsync(string recipientPhone, string templateName, string languageCode, string clientName, string customerNumber, string summary, string crmLink);
+    Task<bool> SendTemplateAsync(string recipientPhone, string templateName, string languageCode, IReadOnlyList<string> bodyParams);
     Task<string?> UploadMediaAsync(byte[] fileBytes, string fileName, string mimeType);
     Task<bool> SendDocumentAsync(string recipientPhone, byte[] documentBytes, string fileName, string? caption = null, string mimeType = "application/pdf");
     Task<bool> SendImageAsync(string recipientPhone, byte[] imageBytes, string fileName, string mimeType, string? caption = null);

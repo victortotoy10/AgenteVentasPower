@@ -115,7 +115,16 @@ SELECT
         WHEN 'superseded' THEN 'superseded'
         ELSE NULL
     END AS ReasonCode,
-    'Migración inicial Capa 1 (estado origen: ' || COALESCE(q.Status, 'draft') || ')' AS ReasonNote,
+    CASE
+        WHEN LOWER(COALESCE(q.Status, '')) = 'superseded' THEN (
+            SELECT c.QuoteNumber
+            FROM Quotations c
+            WHERE c.ParentQuoteId = q.Id
+            ORDER BY c.Id DESC
+            LIMIT 1
+        )
+        ELSE NULLIF(TRIM(q.LostReason), '')
+    END AS ReasonNote,
     COALESCE(q.ClosedAt, q.CreatedAt, CURRENT_TIMESTAMP) AS CreatedAt
 FROM Quotations q
 WHERE LOWER(COALESCE(q.Status, 'draft')) IN (

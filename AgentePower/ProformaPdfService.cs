@@ -139,7 +139,7 @@ public class ProformaPdfService : IProformaPdfService
         var logoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "logo-mk-proforma.png");
         byte[]? logoBytes = File.Exists(logoPath) ? File.ReadAllBytes(logoPath) : null;
 
-        var issueDate = DateTime.UtcNow.AddHours(-5).ToString("dd/MM/yyyy");
+        var issueDate = EcuadorTime.NowEcuador.ToString("dd/MM/yyyy");
         var clientPhone = string.IsNullOrWhiteSpace(req.CustomerNumber) ? "N/A" : req.CustomerNumber;
         var clientName = string.IsNullOrWhiteSpace(req.CustomerName) ? clientPhone : req.CustomerName;
         var clientRuc = string.IsNullOrWhiteSpace(req.ClientRuc) ? "N/A" : req.ClientRuc;
@@ -284,7 +284,7 @@ public class ProformaPdfService : IProformaPdfService
                             info.Spacing(4);
                             info.Item().PaddingBottom(4).Text("Información Adicional").Bold().FontSize(9.5f);
                             var validDays = Math.Clamp(req.ValidityDays, 1, 90);
-                            var validUntilStr = DateTime.UtcNow.AddHours(-5).AddDays(validDays).ToString("dd/MM/yyyy");
+                            var validUntilStr = EcuadorTime.NowEcuador.AddDays(validDays).ToString("dd/MM/yyyy");
                             AddPairRow(info, "Descripción:", string.IsNullOrWhiteSpace(req.DeliveryNote) ? "TIEMPO DE ENTREGA INMEDIATO" : req.DeliveryNote);
                             AddPairRow(info, "Validez:", $"{validDays} DÍAS (HASTA {validUntilStr})");
                             AddPairRow(info, "Garantía:", string.IsNullOrWhiteSpace(req.Warranty) ? "12 MESES" : req.Warranty);

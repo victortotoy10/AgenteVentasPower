@@ -98,7 +98,19 @@ public sealed class WhatsAppCloudClient(
         string summary,
         string crmLink)
     {
-        string[] bodyParams = [clientName, customerNumber, summary, crmLink];
+        return await SendTemplateAsync(
+            recipientPhone,
+            templateName,
+            languageCode,
+            new[] { clientName, customerNumber, summary, crmLink });
+    }
+
+    public async Task<bool> SendTemplateAsync(
+        string recipientPhone,
+        string templateName,
+        string languageCode,
+        IReadOnlyList<string> bodyParams)
+    {
         var parameters = bodyParams
             .Select(p =>
             {
@@ -109,6 +121,10 @@ public sealed class WhatsAppCloudClient(
             })
             .ToArray();
 
+        var components = parameters.Length > 0
+            ? new object[] { new { type = "body", parameters } }
+            : Array.Empty<object>();
+
         var payload = new
         {
             messaging_product = "whatsapp",
@@ -118,10 +134,7 @@ public sealed class WhatsAppCloudClient(
             {
                 name = templateName,
                 language = new { code = languageCode },
-                components = new object[]
-                {
-                    new { type = "body", parameters }
-                }
+                components
             }
         };
         return await SendPayloadAsync(payload, $"PLANTILLA '{templateName}' A {recipientPhone}");
