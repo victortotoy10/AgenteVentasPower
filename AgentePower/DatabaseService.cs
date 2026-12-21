@@ -184,6 +184,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
             CREATE INDEX IF NOT EXISTS idx_products_brand ON ProductsCatalog (Brand);
             CREATE INDEX IF NOT EXISTS idx_products_line ON ProductsCatalog (BusinessLine);
+            CREATE INDEX IF NOT EXISTS idx_products_family ON ProductsCatalog (Family);
             CREATE INDEX IF NOT EXISTS idx_products_series ON ProductsCatalog (Series);
             CREATE INDEX IF NOT EXISTS idx_products_code ON ProductsCatalog (Code);
 
@@ -965,8 +966,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
         try
         {
-            await using var connection = new SqliteConnection(_connectionString);
-            await connection.OpenAsync();
+            await using var connection = await OpenConnectionAsync();
 
             // 2. Extraer términos significativos filtrando stopwords, limpiando símbolos (#, .) y expandiendo sinónimos
             var splitSeparators = new[] { ' ', ',', '.', ';', '?', '!', '(', ')', '"', '\'', '-', '/', '\\', '#', ':', '+' };
@@ -1161,6 +1161,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         pragma.CommandText = """
             PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA cache_size = -16000;
+            PRAGMA temp_store = MEMORY;
         """;
         await pragma.ExecuteNonQueryAsync();
         return connection;
@@ -2699,8 +2702,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     {
         try
         {
-            await using var connection = new SqliteConnection(_connectionString);
-            await connection.OpenAsync();
+            await using var connection = await OpenConnectionAsync();
             await using var transaction = await connection.BeginTransactionAsync();
 
             var customerUuid = GeneratePseudonymousUuid(customerNumber);
@@ -2763,8 +2765,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         var list = new List<Dictionary<string, object>>();
         try
         {
-            await using var connection = new SqliteConnection(_connectionString);
-            await connection.OpenAsync();
+            await using var connection = await OpenConnectionAsync();
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
                 SELECT Code, Name, Brand, Family, Series, SearchCount, LastQueriedAt
@@ -2804,8 +2805,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         var list = new List<Dictionary<string, object>>();
         try
         {
-            await using var connection = new SqliteConnection(_connectionString);
-            await connection.OpenAsync();
+            await using var connection = await OpenConnectionAsync();
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
                 SELECT Brand, COUNT(*) AS TotalConsultas, COUNT(DISTINCT ProductCode) AS ProductosDistintos
@@ -2839,8 +2839,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         var list = new List<Dictionary<string, object>>();
         try
         {
-            await using var connection = new SqliteConnection(_connectionString);
-            await connection.OpenAsync();
+            await using var connection = await OpenConnectionAsync();
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
                 SELECT Family, COUNT(*) AS TotalConsultas
