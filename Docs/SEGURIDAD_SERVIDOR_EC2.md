@@ -7,7 +7,7 @@
 > 2. Si falta `META_APP_SECRET`, `POST /api/whatsapp/webhook` responderá **`401 Unauthorized`** (Meta dejará de entregar mensajes).
 > 3. Si falta `VERIFY_TOKEN`, `GET /api/whatsapp/webhook` responderá **`403 Forbidden`**.
 >
-> **Asegúrate de configurar `/etc/agenteventas/env` (y sincronizar `INTERNAL_API_KEY` con el CRM Next.js) ANTES de reiniciar `agenteventas.service`.**
+> **Asegúrate de configurar `/etc/agenteventas/agenteventas.env` (y sincronizar `INTERNAL_API_KEY` con el CRM Next.js en `/etc/agenteventas/powercrm.env`) ANTES de reiniciar `agenteventas.service`.**
 
 ---
 
@@ -34,10 +34,10 @@ El servicio de metadatos clásico (`IMDSv1`) es vulnerable a ataques SSRF si alg
 4. Guarda los cambios.
 
 ### 1.3 Backups automáticos (Snapshots EBS + SQLite)
-- **AWS Data Lifecycle Manager (DLM):** En **EC2 -> Elastic Block Store -> Lifecycle Manager**, crea una política diaria de snapshots de tu volumen EBS (retención 7–14 días).
-- **Backup consistente de SQLite:** Un snapshot en caliente puede capturar SQLite a mitad de transacción WAL. Programa en `cron` dentro del EC2 un volcado seguro con `.backup`:
+- **AWS Data Lifecycle Manager (DLM):** En **EC2 -> Elastic Block Store -> Lifecycle Manager**, crea una política diaria de snapshots de tu volumen EBS a las **`03:00 UTC`** (retención 7–14 días).
+- **Backup consistente de SQLite:** Un snapshot en caliente puede capturar SQLite a mitad de transacción WAL. Programa en `/etc/cron.d/agenteventas-backup` un volcado seguro con `.backup` a las **`02:45 UTC`** (15 minutos antes del snapshot EBS DLM de las `03:00 UTC`), restringiendo permisos a `chmod 640` y retención de 7 días:
   ```bash
-  0 3 * * * sqlite3 /var/www/AgenteVentasPower/publish/agente_ventas.db ".backup '/var/backups/agenteventas/agente_$(date +\%F).db'"
+  45 2 * * * ubuntu sqlite3 /var/www/AgenteVentasPower/publish/agente_ventas.db ".backup '/var/backups/agenteventas/agente_$(date +\%F).db'" && chmod 640 /var/backups/agenteventas/agente_*.db && find /var/backups/agenteventas -name 'agente_*.db' -mtime +7 -delete
   ```
 
 ### 1.4 Alertas de consumo y presupuesto (detección temprana de intrusión / mineros)
@@ -46,8 +46,12 @@ El servicio de metadatos clásico (`IMDSv1`) es vulnerable a ataques SSRF si alg
 
 ### 1.5 Cloudflare DNS (`agente.powerelectrimk.com` y `crm.powerelectrimk.com`)
 - Actualmente `agente.powerelectrimk.com` y `crm.powerelectrimk.com` resuelven directo a la IP pública de EC2 (Proxy **OFF** / nube gris), mientras `powerelectrimk.com` sí usa Cloudflare Proxy.
-- Para **`crm.powerelectrimk.com`** (panel interno de asesores): conviene activar el **Proxy de Cloudflare (nube naranja)** con modo SSL **Full (strict)** y añadir una regla WAF / Cloudflare Access (OTP por correo) antes de llegar al servidor.
-- Para **`agente.powerelectrimk.com`** (webhook de Meta): si activas Proxy naranja en Cloudflare, asegúrate de que las reglas Bot Fight Mode / WAF **no bloqueen** el User-Agent `facebookexternalhit` ni las peticiones `POST /api/whatsapp/webhook` de Meta.
+- **`agente.powerelectrimk.com` (webhook de Meta): mantener en DNS Only (nube gris).**
+  - Activar Proxy naranja en el subdominio del webhook puede provocar fallos con los servidores de Meta (`facebookexternalhit`, reglas Bot Fight Mode/WAF que desafían o bloquean `POST /api/whatsapp/webhook`, timeouts de entrega o errores si el modo SSL no está en **Full (strict)**).
+- **`crm.powerelectrimk.com` (panel interno de asesores): sí conviene activar el Proxy de Cloudflare (nube naranja).**
+  - Meta nunca llama al CRM; el CRM se comunica con `AgentePower` internamente por `http://127.0.0.1:5252`.
+  - Usa modo SSL **Full (strict)** y añade una regla WAF / Cloudflare Access (OTP por correo) antes de llegar al servidor.
+- **Limitación importante:** mientras `agente.powerelectrimk.com` comparta la misma instancia EC2 en nube gris, la IP pública del servidor seguirá visible en DNS vía `agente.powerelectrimk.com`. Por eso el bloque `default_server` en Nginx, UFW y los Security Groups de AWS siguen siendo obligatorios.
 
 ---
 
@@ -62,10 +66,10 @@ bash audit_ec2.sh
 ### 2.2 Paso previo obligatorio: proteger secretos fuera de `/var/www/`
 No guardes secretos en `.env` dentro de `/var/www/` ni en texto plano dentro de `agenteventas.service` (que tiene permisos `644`).
 
-1. Crea el directorio y archivo de secretos con permisos estrictos:
+1. Crea el directorio y archivo de secretos con permisos estrictos (`/etc/agenteventas/agenteventas.env`, que convive con `/etc/agenteventas/powercrm.env` y `/etc/agenteventas/powerweb.env`):
    ```bash
    sudo mkdir -p /etc/agenteventas
-   sudo tee /etc/agenteventas/env > /dev/null <<'EOF'
+   sudo tee /etc/agenteventas/agenteventas.env > /dev/null <<'EOF'
    ASPNETCORE_ENVIRONMENT=Production
    ASPNETCORE_URLS=http://127.0.0.1:5252
    VERIFY_TOKEN=REEMPLAZA_CON_EL_MISMO_DE_META
@@ -78,10 +82,10 @@ No guardes secretos en `.env` dentro de `/var/www/` ni en texto plano dentro de 
    CRM_BASE_URL=https://crm.powerelectrimk.com
    EOF
 
-   sudo chown root:ubuntu /etc/agenteventas/env
-   sudo chmod 640 /etc/agenteventas/env
+   sudo chown root:ubuntu /etc/agenteventas/agenteventas.env
+   sudo chmod 640 /etc/agenteventas/agenteventas.env
    ```
-   *(Genera `INTERNAL_API_KEY` con `openssl rand -hex 32` y coloca **exactamente el mismo valor** en las variables de entorno del CRM Next.js como `INTERNAL_API_KEY` / cabecera `X-Api-Key`.)*
+   *(Genera `INTERNAL_API_KEY` con `openssl rand -hex 32` y coloca **exactamente el mismo valor** en las variables de entorno del CRM Next.js en `/etc/agenteventas/powercrm.env` como `INTERNAL_API_KEY` / cabecera `X-Api-Key`.)*
    *(Obtén `META_APP_SECRET` en **Meta for Developers -> Tu App -> Configuración de la app -> Básica -> Clave secreta de la app**.)*
 
 2. Edita `/etc/systemd/system/agenteventas.service` para quitar los `Environment=` con secretos y usar:
@@ -89,14 +93,13 @@ No guardes secretos en `.env` dentro de `/var/www/` ni en texto plano dentro de 
    [Service]
    User=ubuntu
    WorkingDirectory=/var/www/AgenteVentasPower/publish
-   EnvironmentFile=/etc/agenteventas/env
+   EnvironmentFile=/etc/agenteventas/agenteventas.env
    ExecStart=/usr/bin/dotnet /var/www/AgenteVentasPower/publish/AgentePower.dll
    Restart=always
-   RestartSec=5
+   RestartSec=10
+   SyslogIdentifier=agenteventas
    NoNewPrivileges=true
    PrivateTmp=true
-   ProtectSystem=strict
-   ReadWritePaths=/var/www/AgenteVentasPower/publish
    ```
    Luego recarga:
    ```bash
@@ -122,12 +125,55 @@ Puedes revisar y ejecutar [`scripts/server-security/harden_ec2_ubuntu24.sh`](../
    - Configura `/etc/fail2ban/jail.local` con **`backend = systemd`** (en Ubuntu 24.04 `/var/log/auth.log` puede no existir por el uso de `journald`; sin `backend = systemd`, `fail2ban` falla al iniciar `[sshd]`).
 
 ### 2.4 Hardening de Nginx (`/etc/nginx/`)
-1. En `/etc/nginx/nginx.conf`, dentro de `http { ... }`, asegúrate de tener:
+
+> **No actives `proxy_cache` en Nginx** para el CRM ni para el webhook de WhatsApp. Al no haber caché en Nginx, no es necesario configurar `proxy_cache_key` ni `proxy_no_cache`. Si más adelante añades una capa de caché externa frente al CRM, envía `Cache-Control: no-store` en las respuestas autenticadas (porque Next.js suele autenticar por cookie, no solo por `Authorization`).
+
+> [!IMPORTANT]
+> En la instancia actual de producción (`agente.powerelectrimk.com`), el virtual host reside dentro de `/etc/nginx/sites-available/default` (symlink `/etc/nginx/sites-enabled/default`). **No elimines ese symlink ni ejecutes `harden_nginx_ubuntu24.sh` sobre la instancia ya endurecida** (los cambios de `default_server` y `ssl_protocols TLSv1.2 TLSv1.3;` ya fueron aplicados directamente en producción).
+
+Puedes aplicar la base automatizada en una instalación nueva (con respaldo previo y rollback automático) usando [`scripts/server-security/harden_nginx_ubuntu24.sh`](../scripts/server-security/harden_nginx_ubuntu24.sh):
+```bash
+sudo bash harden_nginx_ubuntu24.sh
+```
+Este script configura:
+- `server_tokens off;` en `/etc/nginx/conf.d/00-security-tokens.conf` (solo si no existe ya una directiva activa).
+- El snippet reutilizable `/etc/nginx/snippets/security-headers.conf` con las cabeceras HTTP (`Strict-Transport-Security`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`) y los bloqueos de dotfiles (`.env`, `.git`) y extensiones sensibles (`.db`, `.sqlite`, `.env`, `.bak`, `.sql`, `.config`).
+- El bloqueo de dominios desconocidos / acceso directo por IP en `/etc/nginx/conf.d/00-reject-unknown-hosts.conf` (si no existe ya otro `default_server`):
+  ```nginx
+  server {
+      listen 80 default_server;
+      # Añade listen [::]:80 default_server; solo si tus sitios escuchan en [::]:80
+      server_name _;
+      return 444;
+  }
+
+  server {
+      listen 443 ssl default_server;
+      # Añade listen [::]:443 ssl default_server; solo si tus sitios escuchan en [::]:443
+      server_name _;
+      ssl_reject_handshake on;
+  }
+  ```
+  - **¿Afecta a Meta WhatsApp Cloud API?** **No.** Meta siempre se conecta usando el dominio configurado en el webhook (`agente.powerelectrimk.com`), enviando tanto el **SNI** en TLS como el encabezado `Host: agente.powerelectrimk.com`, por lo que cae en tu bloque `server` legítimo y nunca en `default_server`.
+
+Luego revisa manualmente tus dos virtual hosts:
+1. **Redirección HTTP -> HTTPS con dominio fijo (no `$http_host`)** en los bloques de puerto `80`:
    ```nginx
-   server_tokens off;
+   server {
+       listen 80;
+       server_name agente.powerelectrimk.com;
+       return 301 https://agente.powerelectrimk.com$request_uri;
+   }
+
+   server {
+       listen 80;
+       server_name crm.powerelectrimk.com;
+       return 301 https://crm.powerelectrimk.com$request_uri;
+   }
    ```
-2. En el `server {}` de `agente.powerelectrimk.com` (puerto 443), aplica principio de mínimo privilegio:
-   - Bloquea archivos ocultos (`.env`, `.git`), backups y archivos SQLite.
+   *(Usar el dominio escrito explícitamente evita construir URLs con un encabezado `Host` manipulado por el cliente).*
+
+2. En el `server {}` de `agente.powerelectrimk.com` (puerto 443), incluye el snippet y aplica principio de mínimo privilegio:
    - Si el CRM Next.js corre en el **mismo servidor EC2**, el CRM debe comunicarse con `http://127.0.0.1:5252` por loopback interno y **Nginx NO debe exponer a Internet** los endpoints internos `/api/proforma/*`, `/api/analytics/*`, `/api/media/*`, `/api/conversations/*` ni `/api/whatsapp/enviar-media`:
    ```nginx
    server {
@@ -136,19 +182,7 @@ Puedes revisar y ejecutar [`scripts/server-security/harden_ec2_ubuntu24.sh`](../
 
        # Certificados manejados por Certbot...
 
-       add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
-
-       # Bloquear dotfiles (.env, .git) excepto ACME well-known
-       location ~ /\.(?!well-known) {
-           deny all;
-           return 404;
-       }
-
-       # Bloquear archivos sensibles o bases de datos por si existieran en el root
-       location ~* \.(db|sqlite|sqlite3|env|bak|sql|config)$ {
-           deny all;
-           return 404;
-       }
+       include snippets/security-headers.conf;
 
        # Público solo para Meta WhatsApp Cloud API
        location = /api/whatsapp/webhook {
@@ -177,8 +211,8 @@ Puedes revisar y ejecutar [`scripts/server-security/harden_ec2_ubuntu24.sh`](../
    ```
    *(Si el CRM estuviera en otro servidor distinto, en lugar de `return 404;` deja el `proxy_pass` protegido además por `INTERNAL_API_KEY` vía cabecera `X-Api-Key` y lista blanca de IP en Nginx `allow <IP_CRM>; deny all;`.)*
 
-3. En el `server {}` de `crm.powerelectrimk.com`:
-   - Añade los mismos bloques de denegación de dotfiles (`location ~ /\.(?!well-known)`) y extensiones `.db/.env/.sqlite`, `add_header Strict-Transport-Security`, y verifica que `Next.js` escuche solo en `127.0.0.1:3000`.
+3. En el `server {}` de `crm.powerelectrimk.com` (puerto 443):
+   - Incluye `include snippets/security-headers.conf;` (quita directivas duplicadas de `add_header` o `location` si ya las tenías pegadas) y verifica que `Next.js` escuche solo en `127.0.0.1:3000`.
 4. Valida y recarga Nginx:
    ```bash
    sudo nginx -t && sudo systemctl reload nginx
@@ -218,4 +252,14 @@ curl -i -X POST https://agente.powerelectrimk.com/api/whatsapp/webhook -H "Conte
 
 # 5. /health público no debe mostrar ramMb ni skusCount
 curl -s https://agente.powerelectrimk.com/health
+
+# 6. Host desconocido / acceso directo por IP rechazado (Punto 3: default_server)
+curl -i -H "Host: evil.example" http://<IP_SERVIDOR_EC2>/
+curl -i http://<IP_SERVIDOR_EC2>/
+curl -vk https://<IP_SERVIDOR_EC2>/
+
+# 7. Redirección HTTP -> HTTPS con dominio fijo y cabeceras de seguridad presentes (Puntos 4, 5 y 6)
+curl -I http://crm.powerelectrimk.com/
+curl -I https://crm.powerelectrimk.com/ | grep -iE 'strict-transport-security|x-content-type-options|x-frame-options|referrer-policy|server:'
+curl -I https://agente.powerelectrimk.com/health | grep -iE 'strict-transport-security|x-content-type-options|x-frame-options|referrer-policy|server:'
 ```
