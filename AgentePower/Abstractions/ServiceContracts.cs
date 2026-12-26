@@ -39,8 +39,10 @@ public interface IConversationStore
     Task<List<string>> GetInactiveBotSessionsAsync(int inactivityMinutes, string? excludeNumber = null);
     Task MarkInactivityNudgeSentAsync(string customerNumber);
     Task<DateTime?> GetLastCustomerMessageAtAsync(string customerNumber);
+    Task<ConversationState> StartNewSessionAsync(string customerNumber, string reason = "manual");
+    Task<ConversationState> EnsureActiveSessionIdAsync(string customerNumber);
     Task SaveMessageAsync(string customerNumber, string role, string message, string? mediaUrl = null, string? mediaType = null);
-    Task<List<ChatRecord>> GetRecentHistoryAsync(string customerNumber, int limit = 6);
+    Task<List<ChatRecord>> GetRecentHistoryAsync(string customerNumber, int limit = 6, long? afterMessageId = null, long? beforeOrEqualMessageId = null);
 }
 
 public interface IAdvisorStore
@@ -82,7 +84,8 @@ public interface IQuotationStore
         string origin = "asesor",
         double ivaRate = 15.0,
         string actorType = "advisor",
-        string? actorName = null);
+        string? actorName = null,
+        string? sessionId = null);
 
     Task<QuotationRecord?> GetQuotationByNumberAsync(string quoteNumber);
     Task<QuotationRecord?> GetLatestQuotationForCustomerAsync(string customerNumber);

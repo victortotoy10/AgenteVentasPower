@@ -6,6 +6,7 @@ using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.OpenApi.Models;
 using AgentePower;
 using AgentePower.Services;
 
@@ -26,7 +27,29 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
 // Inyección de Dependencias (DIP / ISP)
 // =========================================================================
 builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen();
+builder.Services.AddSwaggerGen(options =>
+{
+    options.SwaggerDoc("v1", new OpenApiInfo
+    {
+        Title = "AgentePower API",
+        Version = "v1",
+        Description = "API HTTP/REST Nivel 2 (Richardson) — Agente Comercial WhatsApp, Proformas y Telemetría Power ElectriMK"
+    });
+});
+builder.Services.AddProblemDetails(options =>
+{
+    options.CustomizeProblemDetails = ctx =>
+    {
+        if (!ctx.ProblemDetails.Extensions.ContainsKey("success"))
+        {
+            ctx.ProblemDetails.Extensions["success"] = false;
+        }
+        if (!ctx.ProblemDetails.Extensions.ContainsKey("error"))
+        {
+            ctx.ProblemDetails.Extensions["error"] = ctx.ProblemDetails.Detail ?? ctx.ProblemDetails.Title;
+        }
+    };
+});
 builder.Services.AddHttpClient();
 
 builder.Services.AddSingleton<AgentOptions>();
@@ -55,6 +78,15 @@ builder.Services.AddHostedService<InactivityNudgeWorker>();
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = async (context, _) =>
+    {
+        context.HttpContext.Response.Headers.RetryAfter = "60";
+        var result = ApiResponses.Problem(
+            context.HttpContext.Request,
+            StatusCodes.Status429TooManyRequests,
+            "Límite de peticiones excedido. Intenta nuevamente en 60 segundos.");
+        await result.ExecuteAsync(context.HttpContext);
+    };
     options.AddPolicy("webhookPolicy", httpContext =>
     {
         var partitionKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
@@ -71,6 +103,8 @@ builder.Services.AddRateLimiter(options =>
 var app = builder.Build();
 
 app.UseForwardedHeaders();
+app.UseExceptionHandler();
+app.UseStatusCodePages();
 
 if (app.Environment.IsDevelopment())
 {
@@ -122,10 +156,13 @@ app.MapGet("/health", async (HttpRequest req, ICatalogStore catalog, AgentOption
         ramMb
     });
 })
+.WithTags("Health")
 .WithName("HealthCheck")
-.WithSummary("Verifica disponibilidad de SQLite, conteo del catálogo y uso de memoria RAM");
+.WithSummary("Verifica disponibilidad de SQLite, conteo del catálogo y uso de memoria RAM")
+.Produces(StatusCodes.Status200OK);
 
 app.MapGet("/api/whatsapp/webhook", (
+    HttpRequest req,
     [FromQuery(Name = "hub.mode")] string? mode,
     [FromQuery(Name = "hub.verify_token")] string? token,
     [FromQuery(Name = "hub.challenge")] string? challenge,
@@ -139,10 +176,13 @@ app.MapGet("/api/whatsapp/webhook", (
     }
 
     logger.LogWarning("Intento de verificación de webhook fallido. Mode: {Mode}", mode);
-    return Results.StatusCode(StatusCodes.Status403Forbidden);
+    return ApiResponses.Problem(req, StatusCodes.Status403Forbidden, "Verificación de webhook rechazada.");
 })
+.WithTags("WhatsApp")
 .WithName("VerifyWhatsAppWebhook")
-.WithSummary("Valida el webhook frente a Meta WhatsApp Cloud API");
+.WithSummary("Valida el webhook frente a Meta WhatsApp Cloud API")
+.Produces<string>(StatusCodes.Status200OK, "text/plain")
+.ProducesProblem(StatusCodes.Status403Forbidden);
 
 app.MapPost("/api/whatsapp/webhook", async (
     HttpRequest request,
@@ -167,7 +207,7 @@ app.MapPost("/api/whatsapp/webhook", async (
             allowUnsignedInDevelopment: app.Environment.IsDevelopment()))
         {
             logger.LogWarning("Firma criptográfica inválida en webhook de WhatsApp. Petición rechazada con 401 Unauthorized.");
-            return Results.Unauthorized();
+            return ApiResponses.Problem(request, StatusCodes.Status401Unauthorized, "Firma criptográfica inválida en webhook de WhatsApp.");
         }
 
         if (string.IsNullOrWhiteSpace(rawBody)) return Results.Ok();
@@ -237,12 +277,17 @@ app.MapPost("/api/whatsapp/webhook", async (
     return Results.Ok();
 })
 .RequireRateLimiting("webhookPolicy")
+.WithTags("WhatsApp")
 .WithName("ReceiveWhatsAppEvent")
-.WithSummary("Recibe, deduplica por wamid y encola eventos asíncronamente");
+.WithSummary("Recibe, deduplica por wamid y encola eventos asíncronamente")
+.Produces(StatusCodes.Status200OK)
+.ProducesProblem(StatusCodes.Status401Unauthorized)
+.ProducesProblem(StatusCodes.Status429TooManyRequests);
 
 app.MapGet("/api/analytics/demanda", async (HttpRequest req, ICatalogStore catalog, AgentOptions opts) =>
 {
-    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    if (!opts.IsAuthorizedInternalRequest(req))
+        return ApiResponses.Problem(req, StatusCodes.Status401Unauthorized, "No autorizado. Se requiere cabecera X-Api-Key válida.");
 
     var topProducts = await catalog.GetTopDemandedProductsAsync(20);
     var brands = await catalog.GetBrandDemandSummaryAsync();
@@ -256,8 +301,11 @@ app.MapGet("/api/analytics/demanda", async (HttpRequest req, ICatalogStore catal
         DemandaPorFamilia = families
     });
 })
+.WithTags("Analytics")
 .WithName("GetDemandAnalytics")
-.WithSummary("Consulta métricas de demanda y rotación comercial registradas por el agente");
+.WithSummary("Consulta métricas de demanda y rotación comercial registradas por el agente")
+.Produces(StatusCodes.Status200OK)
+.ProducesProblem(StatusCodes.Status401Unauthorized);
 
 app.MapPost("/api/proforma/render", (
     HttpRequest req,
@@ -265,8 +313,10 @@ app.MapPost("/api/proforma/render", (
     IProformaPdfService proformaPdf,
     AgentOptions opts) =>
 {
-    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
-    if (body.Items == null || body.Items.Count == 0) return Results.BadRequest(new { error = "Se requiere al menos un ítem." });
+    if (!opts.IsAuthorizedInternalRequest(req))
+        return ApiResponses.Problem(req, StatusCodes.Status401Unauthorized, "No autorizado. Se requiere cabecera X-Api-Key válida.");
+    if (body.Items == null || body.Items.Count == 0)
+        return ApiResponses.Problem(req, StatusCodes.Status400BadRequest, "Se requiere al menos un ítem.");
 
     var safeQuoteNo = new string((body.QuoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
     var renderNo = string.IsNullOrWhiteSpace(safeQuoteNo) ? "PENDIENTE" : safeQuoteNo;
@@ -277,8 +327,12 @@ app.MapPost("/api/proforma/render", (
     req.HttpContext.Response.Headers["X-Quote-Number"] = renderNo;
     return Results.File(pdfBytes, "application/pdf", fileName);
 })
+.WithTags("Proformas")
 .WithName("RenderProformaPdfOnly")
-.WithSummary("Renderiza el PDF de proforma sin insertar registros duplicados en SQLite");
+.WithSummary("Renderiza el PDF de proforma sin insertar registros duplicados en SQLite")
+.Produces(StatusCodes.Status200OK, contentType: "application/pdf")
+.ProducesProblem(StatusCodes.Status400BadRequest)
+.ProducesProblem(StatusCodes.Status401Unauthorized);
 
 app.MapPost("/api/proforma/pdf", async (
     HttpRequest req,
@@ -286,23 +340,30 @@ app.MapPost("/api/proforma/pdf", async (
     QuotationApprovalService quotationService,
     AgentOptions opts) =>
 {
-    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
-    if (body.Items == null || body.Items.Count == 0) return Results.BadRequest(new { error = "Se requiere al menos un ítem." });
+    if (!opts.IsAuthorizedInternalRequest(req))
+        return ApiResponses.Problem(req, StatusCodes.Status401Unauthorized, "No autorizado. Se requiere cabecera X-Api-Key válida.");
+    if (body.Items == null || body.Items.Count == 0)
+        return ApiResponses.Problem(req, StatusCodes.Status400BadRequest, "Se requiere al menos un ítem.");
 
     try
     {
         var result = await quotationService.CreateAndRenderAsync(body.ToProformaRequest("pendiente"));
         req.HttpContext.Response.Headers["X-Quote-Number"] = result.QuoteNumber;
         req.HttpContext.Response.Headers["X-Quotation-Id"] = result.QuotationId.ToString();
-        return Results.File(result.PdfBytes, "application/pdf", result.FileName);
+        return ApiResponses.CreatedFile(result.PdfBytes, "application/pdf", result.FileName, $"/api/proforma/{result.QuoteNumber}");
     }
     catch (InvalidOperationException ex)
     {
-        return Results.Conflict(new { success = false, error = ex.Message });
+        return ApiResponses.Problem(req, StatusCodes.Status409Conflict, ex.Message);
     }
 })
+.WithTags("Proformas")
 .WithName("GenerateProformaPdf")
-.WithSummary("Genera el PDF oficial de Proforma Power ElectriMK con cálculo determinista");
+.WithSummary("Genera el PDF oficial de Proforma Power ElectriMK con cálculo determinista")
+.Produces(StatusCodes.Status201Created, contentType: "application/pdf")
+.ProducesProblem(StatusCodes.Status400BadRequest)
+.ProducesProblem(StatusCodes.Status401Unauthorized)
+.ProducesProblem(StatusCodes.Status409Conflict);
 
 static async Task<(bool WindowOpen, double? HoursSinceLastMsg, string? Warning)> EvaluateMeta24hWindowAsync(
     IConversationStore conversationStore,
@@ -329,19 +390,21 @@ app.MapPost("/api/proforma/enviar", async (
     IWhatsAppClient whatsAppClient,
     AgentOptions opts) =>
 {
-    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
-    if (string.IsNullOrWhiteSpace(body.CustomerNumber)) return Results.BadRequest(new { error = "CustomerNumber requerido." });
-    if (body.Items == null || body.Items.Count == 0) return Results.BadRequest(new { error = "Se requiere al menos un ítem." });
+    if (!opts.IsAuthorizedInternalRequest(req))
+        return ApiResponses.Problem(req, StatusCodes.Status401Unauthorized, "No autorizado. Se requiere cabecera X-Api-Key válida.");
+    if (string.IsNullOrWhiteSpace(body.CustomerNumber))
+        return ApiResponses.Problem(req, StatusCodes.Status400BadRequest, "CustomerNumber requerido.");
+    if (body.Items == null || body.Items.Count == 0)
+        return ApiResponses.Problem(req, StatusCodes.Status400BadRequest, "Se requiere al menos un ítem.");
 
     var proformaReq = body.ToProformaRequest("aprobado");
     var unpricedCount = proformaReq.Items.Count(i => i.UnitPrice <= 0.0);
     if (unpricedCount > 0)
     {
-        return Results.BadRequest(new
-        {
-            success = false,
-            error = $"La proforma tiene {unpricedCount} ítem(s) con precio $0.00 (por definir). Completa los precios antes de enviar por WhatsApp."
-        });
+        return ApiResponses.Problem(
+            req,
+            StatusCodes.Status400BadRequest,
+            $"La proforma tiene {unpricedCount} ítem(s) con precio $0.00 (por definir). Completa los precios antes de enviar por WhatsApp.");
     }
 
     ProformaResult result;
@@ -351,7 +414,7 @@ app.MapPost("/api/proforma/enviar", async (
     }
     catch (InvalidOperationException ex)
     {
-        return Results.Conflict(new { success = false, error = ex.Message });
+        return ApiResponses.Problem(req, StatusCodes.Status409Conflict, ex.Message);
     }
 
     var effectiveIvaRate = proformaReq.IncludeIva ? proformaReq.IvaRate : 0m;
@@ -367,7 +430,7 @@ app.MapPost("/api/proforma/enviar", async (
 
     var (windowOpen, hoursSinceLastMessage, warning) = await EvaluateMeta24hWindowAsync(conversationStore, proformaReq.CustomerNumber, sent);
 
-    return Results.Ok(new
+    return Results.Created($"/api/proforma/{result.QuoteNumber}", new
     {
         success = true,
         quotationId = result.QuotationId,
@@ -385,8 +448,13 @@ app.MapPost("/api/proforma/enviar", async (
         warning
     });
 })
+.WithTags("Proformas")
 .WithName("SendProformaPdfWhatsApp")
-.WithSummary("Genera Proforma PDF oficial y la envía por WhatsApp al cliente");
+.WithSummary("Genera Proforma PDF oficial y la envía por WhatsApp al cliente")
+.Produces(StatusCodes.Status201Created)
+.ProducesProblem(StatusCodes.Status400BadRequest)
+.ProducesProblem(StatusCodes.Status401Unauthorized)
+.ProducesProblem(StatusCodes.Status409Conflict);
 
 app.MapGet("/api/proforma/pendientes", async (
     HttpRequest req,
@@ -394,12 +462,16 @@ app.MapGet("/api/proforma/pendientes", async (
     IQuotationStore quotationStore,
     AgentOptions opts) =>
 {
-    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    if (!opts.IsAuthorizedInternalRequest(req))
+        return ApiResponses.Problem(req, StatusCodes.Status401Unauthorized, "No autorizado. Se requiere cabecera X-Api-Key válida.");
     var list = await quotationStore.GetPendingApprovalQuotationsAsync(customerNumber, limit: 25);
     return Results.Ok(new { success = true, data = list });
 })
+.WithTags("Proformas")
 .WithName("GetPendingApprovalProformas")
-.WithSummary("Lista las proformas pendientes de aprobación del asesor");
+.WithSummary("Lista las proformas pendientes de aprobación del asesor")
+.Produces(StatusCodes.Status200OK)
+.ProducesProblem(StatusCodes.Status401Unauthorized);
 
 app.MapPost("/api/proforma/{quoteNumber}/aprobar", async (
     HttpRequest req,
@@ -410,9 +482,11 @@ app.MapPost("/api/proforma/{quoteNumber}/aprobar", async (
     IConversationStore conversationStore,
     AgentOptions opts) =>
 {
-    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    if (!opts.IsAuthorizedInternalRequest(req))
+        return ApiResponses.Problem(req, StatusCodes.Status401Unauthorized, "No autorizado. Se requiere cabecera X-Api-Key válida.");
     var safeNo = new string((quoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
-    if (string.IsNullOrWhiteSpace(safeNo)) return Results.BadRequest(new { success = false, error = "Número de proforma inválido." });
+    if (string.IsNullOrWhiteSpace(safeNo))
+        return ApiResponses.Problem(req, StatusCodes.Status400BadRequest, "Número de proforma inválido.");
 
     var existingQuote = await quotationStore.GetQuotationByNumberAsync(safeNo);
     var res = await quotationService.ApproveAndSendAsync(
@@ -426,9 +500,9 @@ app.MapPost("/api/proforma/{quoteNumber}/aprobar", async (
     {
         return res.StatusCode switch
         {
-            404 => Results.NotFound(new { success = false, error = res.Message }),
-            409 => Results.Conflict(new { success = false, error = res.Message }),
-            _ => Results.BadRequest(new { success = false, error = res.Message })
+            404 => ApiResponses.Problem(req, StatusCodes.Status404NotFound, res.Message),
+            409 => ApiResponses.Problem(req, StatusCodes.Status409Conflict, res.Message),
+            _ => ApiResponses.Problem(req, StatusCodes.Status400BadRequest, res.Message)
         };
     }
 
@@ -448,8 +522,14 @@ app.MapPost("/api/proforma/{quoteNumber}/aprobar", async (
         warning
     });
 })
+.WithTags("Proformas")
 .WithName("ApproveProformaAndSend")
-.WithSummary("Aprueba una proforma pendiente (con descuento opcional) y la envía al cliente por WhatsApp");
+.WithSummary("Aprueba una proforma pendiente (con descuento opcional) y la envía al cliente por WhatsApp")
+.Produces(StatusCodes.Status200OK)
+.ProducesProblem(StatusCodes.Status400BadRequest)
+.ProducesProblem(StatusCodes.Status401Unauthorized)
+.ProducesProblem(StatusCodes.Status404NotFound)
+.ProducesProblem(StatusCodes.Status409Conflict);
 
 app.MapPost("/api/proforma/{quoteNumber}/anular", async (
     HttpRequest req,
@@ -458,9 +538,11 @@ app.MapPost("/api/proforma/{quoteNumber}/anular", async (
     QuotationApprovalService quotationService,
     AgentOptions opts) =>
 {
-    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    if (!opts.IsAuthorizedInternalRequest(req))
+        return ApiResponses.Problem(req, StatusCodes.Status401Unauthorized, "No autorizado. Se requiere cabecera X-Api-Key válida.");
     var safeNo = new string((quoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
-    if (string.IsNullOrWhiteSpace(safeNo)) return Results.BadRequest(new { success = false, error = "Número de proforma inválido." });
+    if (string.IsNullOrWhiteSpace(safeNo))
+        return ApiResponses.Problem(req, StatusCodes.Status400BadRequest, "Número de proforma inválido.");
 
     var res = await quotationService.CancelAsync(
         quoteNumber: safeNo,
@@ -473,61 +555,22 @@ app.MapPost("/api/proforma/{quoteNumber}/anular", async (
     {
         return res.StatusCode switch
         {
-            404 => Results.NotFound(new { success = false, error = res.Message }),
-            409 => Results.Conflict(new { success = false, error = res.Message }),
-            _ => Results.BadRequest(new { success = false, error = res.Message })
+            404 => ApiResponses.Problem(req, StatusCodes.Status404NotFound, res.Message),
+            409 => ApiResponses.Problem(req, StatusCodes.Status409Conflict, res.Message),
+            _ => ApiResponses.Problem(req, StatusCodes.Status400BadRequest, res.Message)
         };
     }
 
     return Results.Ok(new { success = true, message = res.Message });
 })
+.WithTags("Proformas")
 .WithName("CancelProforma")
-.WithSummary("Anula una proforma pendiente o aprobada registrando el motivo en QuotationStatusHistory");
-
-app.MapPost("/api/proforma/{quoteNumber}/rechazar", async (
-    HttpRequest req,
-    string quoteNumber,
-    QuotationApprovalService quotationService,
-    AgentOptions opts) =>
-{
-    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
-    var safeNo = new string((quoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
-    if (string.IsNullOrWhiteSpace(safeNo)) return Results.BadRequest(new { success = false, error = "Número de proforma inválido." });
-
-    QuotationCancelApiPayload? body = null;
-    if (req.HasJsonContentType())
-    {
-        try
-        {
-            body = await req.ReadFromJsonAsync<QuotationCancelApiPayload>();
-        }
-        catch
-        {
-            body = null;
-        }
-    }
-
-    var res = await quotationService.CancelAsync(
-        quoteNumber: safeNo,
-        reasonCode: "advisor_cancelled",
-        reasonNote: body?.ReasonNote,
-        advisorName: body?.AdvisorName,
-        actorType: body?.ActorType ?? "advisor");
-
-    if (!res.Success)
-    {
-        return res.StatusCode switch
-        {
-            404 => Results.NotFound(new { success = false, error = res.Message }),
-            409 => Results.Conflict(new { success = false, error = res.Message }),
-            _ => Results.BadRequest(new { success = false, error = res.Message })
-        };
-    }
-
-    return Results.Ok(new { success = true, message = res.Message });
-})
-.WithName("RejectProformaDraft")
-.WithSummary("Alias temporal hacia anulación (reasonCode = advisor_cancelled)");
+.WithSummary("Anula una proforma pendiente o aprobada registrando el motivo en QuotationStatusHistory")
+.Produces(StatusCodes.Status200OK)
+.ProducesProblem(StatusCodes.Status400BadRequest)
+.ProducesProblem(StatusCodes.Status401Unauthorized)
+.ProducesProblem(StatusCodes.Status404NotFound)
+.ProducesProblem(StatusCodes.Status409Conflict);
 
 app.MapGet("/api/proforma/{quoteNumber}/historial", async (
     HttpRequest req,
@@ -535,12 +578,15 @@ app.MapGet("/api/proforma/{quoteNumber}/historial", async (
     IQuotationStore quotationStore,
     AgentOptions opts) =>
 {
-    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    if (!opts.IsAuthorizedInternalRequest(req))
+        return ApiResponses.Problem(req, StatusCodes.Status401Unauthorized, "No autorizado. Se requiere cabecera X-Api-Key válida.");
     var safeNo = new string((quoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
-    if (string.IsNullOrWhiteSpace(safeNo)) return Results.BadRequest(new { success = false, error = "Número de proforma inválido." });
+    if (string.IsNullOrWhiteSpace(safeNo))
+        return ApiResponses.Problem(req, StatusCodes.Status400BadRequest, "Número de proforma inválido.");
 
     var q = await quotationStore.GetQuotationByNumberAsync(safeNo);
-    if (q == null) return Results.NotFound(new { success = false, error = $"Proforma #{safeNo} no encontrada." });
+    if (q == null)
+        return ApiResponses.Problem(req, StatusCodes.Status404NotFound, $"Proforma #{safeNo} no encontrada.");
 
     var history = await quotationStore.GetQuotationStatusHistoryByNumberAsync(safeNo);
     return Results.Ok(new
@@ -551,20 +597,33 @@ app.MapGet("/api/proforma/{quoteNumber}/historial", async (
         data = history
     });
 })
+.WithTags("Proformas")
 .WithName("GetProformaStatusHistory")
-.WithSummary("Consulta el historial inmutable de cambios de estado de una proforma");
+.WithSummary("Consulta el historial inmutable de cambios de estado de una proforma")
+.Produces(StatusCodes.Status200OK)
+.ProducesProblem(StatusCodes.Status400BadRequest)
+.ProducesProblem(StatusCodes.Status401Unauthorized)
+.ProducesProblem(StatusCodes.Status404NotFound);
 
 app.MapGet("/api/proforma/{quoteNumber}", (HttpRequest req, string quoteNumber, AgentOptions opts) =>
 {
-    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    if (!opts.IsAuthorizedInternalRequest(req))
+        return ApiResponses.Problem(req, StatusCodes.Status401Unauthorized, "No autorizado. Se requiere cabecera X-Api-Key válida.");
     var safeNo = new string((quoteNumber ?? "").Where(char.IsLetterOrDigit).ToArray());
-    if (string.IsNullOrWhiteSpace(safeNo)) return Results.BadRequest();
+    if (string.IsNullOrWhiteSpace(safeNo))
+        return ApiResponses.Problem(req, StatusCodes.Status400BadRequest, "Número de proforma inválido.");
     var filePath = Path.Combine(AppContext.BaseDirectory, "proformas", $"Cotizacion_{safeNo}.pdf");
-    if (!File.Exists(filePath)) return Results.NotFound();
+    if (!File.Exists(filePath))
+        return ApiResponses.Problem(req, StatusCodes.Status404NotFound, $"Proforma PDF #{safeNo} no encontrada.");
     return Results.File(filePath, "application/pdf", $"Cotizacion_{safeNo}.pdf", enableRangeProcessing: true);
 })
+.WithTags("Proformas")
 .WithName("DownloadProformaPdf")
-.WithSummary("Descarga una Proforma PDF previamente generada");
+.WithSummary("Descarga una Proforma PDF previamente generada")
+.Produces(StatusCodes.Status200OK, contentType: "application/pdf")
+.ProducesProblem(StatusCodes.Status400BadRequest)
+.ProducesProblem(StatusCodes.Status401Unauthorized)
+.ProducesProblem(StatusCodes.Status404NotFound);
 
 app.MapGet("/api/media/{folder}/{filename}", (
     HttpRequest req,
@@ -573,15 +632,20 @@ app.MapGet("/api/media/{folder}/{filename}", (
     IMediaStorageService mediaStorage,
     AgentOptions opts) =>
 {
-    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    if (!opts.IsAuthorizedInternalRequest(req))
+        return ApiResponses.Problem(req, StatusCodes.Status401Unauthorized, "No autorizado. Se requiere cabecera X-Api-Key válida.");
     if (!mediaStorage.TryResolveSafeMediaPath(folder, filename, out var fullPath, out var contentType))
     {
-        return Results.NotFound();
+        return ApiResponses.Problem(req, StatusCodes.Status404NotFound, "Archivo multimedia no encontrado.");
     }
     return Results.File(fullPath, contentType, enableRangeProcessing: true);
 })
+.WithTags("Media")
 .WithName("GetStoredMedia")
-.WithSummary("Sirve archivos multimedia almacenados de chats WhatsApp");
+.WithSummary("Sirve archivos multimedia almacenados de chats WhatsApp")
+.Produces(StatusCodes.Status200OK)
+.ProducesProblem(StatusCodes.Status401Unauthorized)
+.ProducesProblem(StatusCodes.Status404NotFound);
 
 app.MapPost("/api/whatsapp/enviar-media", async (
     HttpRequest req,
@@ -590,17 +654,22 @@ app.MapPost("/api/whatsapp/enviar-media", async (
     IMediaStorageService mediaStorage,
     AgentOptions opts) =>
 {
-    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
-    if (!req.HasFormContentType) return Results.BadRequest(new { success = false, error = "Se requiere multipart/form-data." });
+    if (!opts.IsAuthorizedInternalRequest(req))
+        return ApiResponses.Problem(req, StatusCodes.Status401Unauthorized, "No autorizado. Se requiere cabecera X-Api-Key válida.");
+    if (!req.HasFormContentType)
+        return ApiResponses.Problem(req, StatusCodes.Status415UnsupportedMediaType, "Se requiere multipart/form-data.");
 
     var form = await req.ReadFormAsync();
     var file = form.Files.GetFile("file");
     var customerNumber = form["customerNumber"].ToString().Trim();
     var caption = form["caption"].ToString().Trim();
 
-    if (string.IsNullOrWhiteSpace(customerNumber)) return Results.BadRequest(new { success = false, error = "customerNumber es obligatorio." });
-    if (file == null || file.Length == 0) return Results.BadRequest(new { success = false, error = "Archivo adjunto requerido." });
-    if (file.Length > 10 * 1024 * 1024) return Results.BadRequest(new { success = false, error = "El archivo excede el límite de 10 MB." });
+    if (string.IsNullOrWhiteSpace(customerNumber))
+        return ApiResponses.Problem(req, StatusCodes.Status400BadRequest, "customerNumber es obligatorio.");
+    if (file == null || file.Length == 0)
+        return ApiResponses.Problem(req, StatusCodes.Status400BadRequest, "Archivo adjunto requerido.");
+    if (file.Length > 10 * 1024 * 1024)
+        return ApiResponses.Problem(req, StatusCodes.Status413PayloadTooLarge, "El archivo excede el límite de 10 MB.");
 
     HashSet<string> allowedMimes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -614,7 +683,7 @@ app.MapPost("/api/whatsapp/enviar-media", async (
     var safeExt = mediaStorage.ResolveSafeExtension(file.FileName, cleanMime);
     if (safeExt == ".bin")
     {
-        return Results.BadRequest(new { success = false, error = "Tipo de archivo no permitido. Usa JPG, PNG, WEBP, PDF, XLSX o CSV." });
+        return ApiResponses.Problem(req, StatusCodes.Status415UnsupportedMediaType, "Tipo de archivo no permitido. Usa JPG, PNG, WEBP, PDF, XLSX o CSV.");
     }
     if (string.IsNullOrWhiteSpace(cleanMime) || !allowedMimes.Contains(cleanMime))
     {
@@ -641,7 +710,7 @@ app.MapPost("/api/whatsapp/enviar-media", async (
     await conversationStore.SetConversationStateAsync(customerNumber, botActive: false, priority: "high", stage: "negotiation");
     await conversationStore.UpdateContactLastMessageAsync(customerNumber, preview, resetUnread: true);
 
-    return Results.Ok(new
+    return Results.Created(savedUrl, new
     {
         success = true,
         mediaUrl = savedUrl,
@@ -649,8 +718,14 @@ app.MapPost("/api/whatsapp/enviar-media", async (
         dispatchStatus = sent ? "sent_to_whatsapp" : "stored_locally"
     });
 })
+.WithTags("WhatsApp")
 .WithName("SendAdvisorMediaWhatsApp")
-.WithSummary("Envía una imagen o documento desde el CRM al WhatsApp del cliente");
+.WithSummary("Envía una imagen o documento desde el CRM al WhatsApp del cliente")
+.Produces(StatusCodes.Status201Created)
+.ProducesProblem(StatusCodes.Status400BadRequest)
+.ProducesProblem(StatusCodes.Status401Unauthorized)
+.ProducesProblem(StatusCodes.Status413PayloadTooLarge)
+.ProducesProblem(StatusCodes.Status415UnsupportedMediaType);
 
 app.MapPost("/api/conversations/{customerNumber}/resume-bot", async (
     HttpRequest req,
@@ -659,9 +734,11 @@ app.MapPost("/api/conversations/{customerNumber}/resume-bot", async (
     BotResumeService botResumeService,
     AgentOptions opts) =>
 {
-    if (!opts.IsAuthorizedInternalRequest(req)) return Results.Unauthorized();
+    if (!opts.IsAuthorizedInternalRequest(req))
+        return ApiResponses.Problem(req, StatusCodes.Status401Unauthorized, "No autorizado. Se requiere cabecera X-Api-Key válida.");
     var target = Uri.UnescapeDataString(customerNumber ?? string.Empty).Trim();
-    if (string.IsNullOrWhiteSpace(target)) return Results.BadRequest(new { success = false, error = "customerNumber inválido." });
+    if (string.IsNullOrWhiteSpace(target))
+        return ApiResponses.Problem(req, StatusCodes.Status400BadRequest, "customerNumber inválido.");
 
     var (replied, action, replyText) = await botResumeService.ResumeAsync(target, body?.ForceFollowup ?? false);
     return Results.Ok(new
@@ -672,8 +749,12 @@ app.MapPost("/api/conversations/{customerNumber}/resume-bot", async (
         replyText
     });
 })
+.WithTags("Conversations")
 .WithName("ResumeBotConversation")
-.WithSummary("Reactiva el Bot Gemini con lectura de contexto reciente y respuesta opcional de seguimiento o cierre");
+.WithSummary("Reactiva el Bot Gemini con lectura de contexto reciente y respuesta opcional de seguimiento o cierre")
+.Produces(StatusCodes.Status200OK)
+.ProducesProblem(StatusCodes.Status400BadRequest)
+.ProducesProblem(StatusCodes.Status401Unauthorized);
 
 if (!app.Environment.IsDevelopment())
 {

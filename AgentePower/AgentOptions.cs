@@ -42,6 +42,12 @@ public sealed class AgentOptions
         ? Math.Clamp(parsedAutoResumeHours, 0, 168)
         : 4;
 
+    public int SessionIdleResetHours { get; } = int.TryParse(
+        Environment.GetEnvironmentVariable("SESSION_IDLE_RESET_HOURS"),
+        out var parsedSessionIdleHours)
+        ? Math.Clamp(parsedSessionIdleHours, 0, 720)
+        : 24;
+
     public int ProformaValidityDays { get; } = int.TryParse(
         Environment.GetEnvironmentVariable("PROFORMA_VALIDITY_DAYS"),
         out var parsedValidityDays) && parsedValidityDays > 0
@@ -49,7 +55,7 @@ public sealed class AgentOptions
         : 7;
 
     public string AdvisorWhatsAppNumber { get; } = NormalizeEcuadorPhone(
-        Environment.GetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER") ?? "593998089908");
+        Environment.GetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER") ?? "");
     public double AdvisorMaxDiscountPercent { get; } = double.TryParse(
         Environment.GetEnvironmentVariable("ADVISOR_MAX_DISCOUNT_PCT"),
         System.Globalization.NumberStyles.Any,
@@ -88,8 +94,12 @@ public sealed class AgentOptions
     public string CrmBaseUrl { get; } = (Environment.GetEnvironmentVariable("CRM_BASE_URL") ?? "https://crm.powerelectrimk.com").TrimEnd('/');
     public string InternalApiKey { get; } = Environment.GetEnvironmentVariable("INTERNAL_API_KEY") ?? "";
 
+    public Regex DirectHumanRequestRegex { get; } = new(
+        @"\b(hablar\s+con\s+(?:un[ao]?\s+)?(?:asesor[a]?|human[oa]|persona|ejecutiv[oa]|vendedor[a]?|alguien|kely|kelly|ingenier[ao])|atenci[oó]n\s+personalizada|p[aá]s[ae]me\s+(?:directo\s+)?con|comun[ií]c[ae]me\s+con|transfi[eé]r(?:eme|ame)\s+con|der[ií]vame\s+con|quiero\s+(?:un[ao]?\s+)?(?:asesor[a]?|human[oa]))\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     public Regex PauseHandoffRegex { get; } = new(
-        @"\b(hablar\s+con\s+(?:un[ao]?\s+)?(?:asesor[a]?|human[oa]|persona|ejecutiv[oa]|vendedor[a]?|alguien|kely|kelly|ingenier[ao])|atenci[oó]n\s+personalizada|p[aá]same\s+con|comun[ií]came|necesito\s+(?:cr[eé]dito|plazo)|d[ií]as\s+de\s+plazo|cr[eé]dito\s+(?:comercial|directo)|descuento\s+(?:por\s+)?volumen|reclamo|queja|garant[ií]a|no\s+me\s+sirve)\b",
+        @"\b(hablar\s+con\s+(?:un[ao]?\s+)?(?:asesor[a]?|human[oa]|persona|ejecutiv[oa]|vendedor[a]?|alguien|kely|kelly|ingenier[ao])|atenci[oó]n\s+personalizada|p[aá]s[ae]me\s+(?:directo\s+)?con|comun[ií]c[ae]me|necesito\s+(?:cr[eé]dito|plazo)|d[ií]as\s+de\s+plazo|cr[eé]dito\s+(?:comercial|directo)|descuento\s+(?:por\s+)?volumen|reclamo|queja|garant[ií]a|no\s+me\s+sirve)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public Regex QuoteIntentRegex { get; } = new(
@@ -100,8 +110,12 @@ public sealed class AgentOptions
         @"(\b\d+\s*(?:unidad(?:es)?|piezas?|pzas?|mts?|metros?|rollos?|cajas?|equipos?|tablero(?:s)?)\b|\b(?:necesito\s+\d+|son\s+\d+|quiero\s+\d+|para\s+(?:la\s+)?empresa|a\s+nombre\s+de|mi\s+nombre|c[eé]dula|c\.i\.|mi\s+correo)\b|\b\d{10,13}\b|@[\w.-]+\.\w+|\b(?:guayaquil|quito|cuenca|manta|ambato|machala|santo\s+domingo|daule|samborond[oó]n|dur[aá]n|portoviejo|loja|riobamba|ibarra|ecuador|empresa|constructora|s\.a\.|c[ií]a|ltda|ruc)\b)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    public Regex ContinuePreviousIntentRegex { get; } = new(
+        @"(\b20\d{10}\b|#\d{6,}|\b(proforma\s+anterior|cotizaci[oó]n\s+anterior|pedido\s+anterior|consulta\s+anterior|lo\s+de\s+ayer|lo\s+que\s+cotizamos|retomar|continuar\s+(?:con\s+)?(?:la|mi|esa|aquella)\s+(?:proforma|cotizaci[oó]n|consulta|pedido)|sigue\s+vigente|sobre\s+la\s+proforma|misma\s+proforma|agreg(?:a|ar|ame|ale)\s+.*(?:proforma|cotizaci[oó]n)\s+(?:anterior|de\s+ayer))\b)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     public Regex CloseChatRegex { get; } = new(
-        @"^\s*(?:(?:muchas\s+)?gracias[,\s!]*)?(?:(?:todo\s+listo|listo)[,\s]+)?(?:eso\s+(?:es|ser[ií]a)\s+todo|nada\s+m[aá]s|no\s+gracias|ya\s+no\s+necesito\s+nada(?:\s+m[aá]s)?|cierra|cerrar(?:\s+(?:el\s+)?chat|\s+conversaci[oó]n)?)(?:[,\s]+(?:muchas\s+)?gracias)*(?:[,\s]+(?:cierra|cerrar(?:\s+(?:el\s+)?chat|\s+conversaci[oó]n)?))?[\s!?.,👍😊]*$",
+        @"^\s*(?:(?:ok|okay|listo|perfecto|bueno|bien|vale|entendido)[,\s!.]*)?(?:(?:muchas\s+|mil\s+)?gracias(?:\s+por\s+(?:todo|la\s+ayuda|la\s+atenci[oó]n|su\s+ayuda|su\s+atenci[oó]n))?[,\s!.]*)?(?:(?:todo\s+listo|listo)[,\s]+)?(?:eso\s+(?:es|ser[ií]a)\s+todo|nada\s+m[aá]s|no\s+gracias|no\s+quiero\s+nada(?:\s+m[aá]s)?|ya\s+no\s+(?:quiero|necesito)\s+nada(?:\s+m[aá]s)?|cierra(?:\s+ya)?|cerrar(?:\s+ya)?(?:\s+(?:el\s+)?chat|\s+(?:la\s+)?conversaci[oó]n)?|chao|chau|adi[oó]s|hasta\s+(?:luego|pronto|ma[nñ]ana)|nos\s+vemos|que\s+teng(?:a|an|as)\s+(?:un[a]?\s+)?(?:buen|excelente|lindo|feliz)\s+(?:d[ií]a|tarde|noche)|muchas\s+gracias\s+por\s+todo)(?:[,\s!.]+(?:(?:muchas\s+)?gracias(?:\s+por\s+(?:todo|su\s+atenci[oó]n|la\s+ayuda))?|chao|chau|adi[oó]s|hasta\s+(?:luego|pronto|ma[nñ]ana)|nos\s+vemos|no\s+quiero\s+nada(?:\s+m[aá]s)?|ya\s+no\s+(?:quiero|necesito)\s+nada(?:\s+m[aá]s)?|cierra(?:\s+ya)?|cerrar(?:\s+ya)?(?:\s+(?:el\s+)?chat|\s+(?:la\s+)?conversaci[oó]n)?|que\s+teng(?:a|an|as)\s+(?:un[a]?\s+)?(?:buen|excelente|lindo|feliz)\s+(?:d[ií]a|tarde|noche)))*[\s!?.,👍😊]*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public Regex TrivialSkipRagRegex { get; } = new(
@@ -109,7 +123,7 @@ public sealed class AgentOptions
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public Regex ComplexThinkingRegex { get; } = new(
-        @"\b(equivalente|sustituto|reemplazo|compatible|compatibilidad|comparar|diferencia|vs\.?|versus|trif[aá]sic[oa]|monof[aá]sic[oa]|arranque|estrella|tri[aá]ngulo|tablero|diagrama|esquema|calcular|dimensionar|kw|hp|kva|440v|480v|media\s+tensi[oó]n|variador|plc|profinet|modbus|lista|listado|varios\s+productos|proforma\s+de\s+los)\b",
+        @"\b(equivalente|sustituto|reemplazo|compatible|compatibilidad|comparar|diferencia|vs\.?|versus|trif[aá]sic[oa]|monof[aá]sic[oa]|arranque|estrella|tri[aá]ngulo|tablero|diagrama|esquema|calcular|dimensionar|recomiend\w*|amperaje|panel(?:es)?\s+solar(?:es)?|inversor|fotovoltaic[oa]|corriente\s+(?:continua|alterna)|dc|kw|hp|kva|440v|480v|media\s+tensi[oó]n|variador|plc|profinet|modbus|lista|listado|varios\s+productos|proforma\s+de\s+los)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public Regex ClosingSignalRegex { get; } = new(

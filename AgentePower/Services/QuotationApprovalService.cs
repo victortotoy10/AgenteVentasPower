@@ -14,7 +14,7 @@ public sealed class QuotationApprovalService(
     IWhatsAppClient whatsAppClient,
     AgentOptions options)
 {
-    public async Task<string?> TryCreatePendingDraftAsync(ConversationState state, string rawSpec)
+    public async Task<string?> TryCreatePendingDraftAsync(ConversationState state, string rawSpec, bool allowCrossSessionContinuation = false)
     {
         try
         {
@@ -96,11 +96,27 @@ public sealed class QuotationApprovalService(
                 ));
             }
 
-            // Verificar si existe un borrador reciente del sistema (< 3h) para enriquecerlo sin duplicar
+            // Verificar si existe un borrador abierto perteneciente a la sesión activa (o continuidad explícita)
             var pendingList = await quotationStore.GetPendingApprovalQuotationsAsync(state.CustomerNumber, limit: 5);
-            var recentOpenDraft = pendingList.FirstOrDefault(q =>
-                string.Equals(q.Origin, "sistema", StringComparison.OrdinalIgnoreCase) &&
-                IsWithinHours(q.CreatedAt, 3));
+            QuotationRecord? recentOpenDraft = null;
+            if (!string.IsNullOrWhiteSpace(state.ActiveSessionId))
+            {
+                recentOpenDraft = pendingList.FirstOrDefault(q =>
+                    string.Equals(q.Origin, "sistema", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(q.SessionId, state.ActiveSessionId, StringComparison.OrdinalIgnoreCase));
+            }
+            if (recentOpenDraft == null && allowCrossSessionContinuation)
+            {
+                recentOpenDraft = pendingList.FirstOrDefault(q =>
+                    string.Equals(q.Origin, "sistema", StringComparison.OrdinalIgnoreCase));
+            }
+            if (recentOpenDraft == null && !state.ContextResetAt.HasValue)
+            {
+                recentOpenDraft = pendingList.FirstOrDefault(q =>
+                    string.Equals(q.Origin, "sistema", StringComparison.OrdinalIgnoreCase) &&
+                    string.IsNullOrWhiteSpace(q.SessionId) &&
+                    IsWithinHours(q.CreatedAt, 3));
+            }
 
             if (parsedItems.Count == 0 && recentOpenDraft != null)
             {
@@ -109,7 +125,7 @@ public sealed class QuotationApprovalService(
             else if (parsedItems.Count > 0 && recentOpenDraft != null)
             {
                 var previousItems = DeserializeItemsFromJson(recentOpenDraft.ItemsJson);
-                parsedItems = MergeDraftItems(previousItems, parsedItems);
+                parsedItems = ReplaceDraftItems(previousItems, parsedItems);
             }
 
             if (parsedItems.Count == 0) return null;
@@ -157,7 +173,8 @@ public sealed class QuotationApprovalService(
                     Origin: "sistema",
                     IncludeIva: draftIvaRate > 0m,
                     IvaRate: draftIvaRate,
-                    ActorType: "ia"
+                    ActorType: "ia",
+                    SessionId: string.IsNullOrWhiteSpace(recentOpenDraft.SessionId) ? state.ActiveSessionId : recentOpenDraft.SessionId
                 );
                 var updatedTotals = proformaService.CalculateTotals(parsedItems, 0.0, 0.0, includeIva: draftIvaRate > 0m, ivaRate: draftIvaRate);
                 var updatedItemsJson = SerializeItemsJson(parsedItems);
@@ -206,7 +223,8 @@ public sealed class QuotationApprovalService(
                 Status: "pendiente",
                 ValidityDays: options.ProformaValidityDays,
                 Origin: "sistema",
-                ActorType: "ia"
+                ActorType: "ia",
+                SessionId: state.ActiveSessionId
             );
 
             var result = await CreateAndRenderAsync(req);
@@ -586,7 +604,8 @@ public sealed class QuotationApprovalService(
             origin: effectiveReq.Origin,
             ivaRate: (double)totals.IvaRate,
             actorType: effectiveActorType,
-            actorName: effectiveActorName
+            actorName: effectiveActorName,
+            sessionId: effectiveReq.SessionId
         );
 
         var (pdfBytes, filePath, fileName) = proformaService.GeneratePdf(effectiveReq, quoteNumber, totals);
@@ -626,6 +645,7 @@ public sealed class QuotationApprovalService(
     {
         if (string.IsNullOrWhiteSpace(value) || IsCodePlaceholder(value)) return false;
         var v = value.Trim();
+        if (v.StartsWith("PEMK-", StringComparison.OrdinalIgnoreCase)) return false;
         if (v.Contains(' ') || v.Length < 3 || v.Length > 24) return false;
         return v.Any(char.IsDigit) && v.All(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '/' or '.');
     }
@@ -724,6 +744,51 @@ public sealed class QuotationApprovalService(
         return true;
     }
 
+    internal static List<ProformaItemInput> ReplaceDraftItems(List<ProformaItemInput> existingItems, List<ProformaItemInput> incomingItems)
+    {
+        static string NormalizeName(string? name) =>
+            string.Join(" ", (name ?? string.Empty).Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToUpperInvariant();
+
+        static bool HasRealCode(ProformaItemInput item) =>
+            !string.IsNullOrWhiteSpace(item.Code) && !item.Code.Equals("S/C", StringComparison.OrdinalIgnoreCase);
+
+        var replaced = new List<ProformaItemInput>();
+        foreach (var incoming in incomingItems)
+        {
+            var hasCode = HasRealCode(incoming);
+            var normIncomingName = NormalizeName(incoming.Name);
+
+            var effectiveItem = incoming;
+            if (effectiveItem.UnitPrice <= 0.0)
+            {
+                var existingMatch = existingItems.FirstOrDefault(existing =>
+                    existing.UnitPrice > 0.0 &&
+                    ((hasCode && HasRealCode(existing) &&
+                      string.Equals(existing.Code.Trim(), incoming.Code.Trim(), StringComparison.OrdinalIgnoreCase)) ||
+                     (!string.IsNullOrEmpty(normIncomingName) && NormalizeName(existing.Name) == normIncomingName)));
+                if (existingMatch != null)
+                {
+                    effectiveItem = effectiveItem with { UnitPrice = existingMatch.UnitPrice };
+                }
+            }
+
+            var dupIdx = replaced.FindIndex(item =>
+                (hasCode && HasRealCode(item) &&
+                 string.Equals(item.Code.Trim(), effectiveItem.Code.Trim(), StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(normIncomingName) && NormalizeName(item.Name) == normIncomingName));
+
+            if (dupIdx >= 0)
+            {
+                replaced[dupIdx] = effectiveItem;
+            }
+            else
+            {
+                replaced.Add(effectiveItem);
+            }
+        }
+        return replaced;
+    }
+
     internal static List<ProformaItemInput> MergeDraftItems(List<ProformaItemInput> existingItems, List<ProformaItemInput> incomingItems)
     {
         static string NormalizeName(string? name) =>
@@ -798,7 +863,10 @@ public sealed class QuotationApprovalService(
 
                 if (key == "ITEMS")
                 {
-                    if (!IsPlaceholderValue(val)) itemsSpec = val;
+                    if (!IsPlaceholderValue(val) && !val.Equals("MANTENER", StringComparison.OrdinalIgnoreCase))
+                    {
+                        itemsSpec = val;
+                    }
                     continue;
                 }
                 if (key == "CLIENTE")

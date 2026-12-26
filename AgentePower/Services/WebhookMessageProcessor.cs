@@ -226,6 +226,28 @@ public sealed class WebhookMessageProcessor(
             return;
         }
 
+        // 2b. Gestión de sesión conversacional (reinicio tras 24h sin actividad salvo continuidad intencional)
+        var isIntentionalContinuation = !string.IsNullOrWhiteSpace(textoConsulta) &&
+            (options.ContinuePreviousIntentRegex.IsMatch(textoConsulta) ||
+             options.ClosingSignalRegex.IsMatch(textoConsulta));
+        if (state.BotActive && !esAsesora)
+        {
+            var idleHoursForReset = state.LastMessageAt.HasValue
+                ? (DateTime.UtcNow - state.LastMessageAt.Value).TotalHours
+                : 0.0;
+            if (options.SessionIdleResetHours > 0 &&
+                !isIntentionalContinuation &&
+                state.LastMessageAt.HasValue &&
+                idleHoursForReset >= options.SessionIdleResetHours)
+            {
+                state = await conversationStore.StartNewSessionAsync(numeroCliente, reason: "idle_24h");
+            }
+            else if (string.IsNullOrWhiteSpace(state.ActiveSessionId))
+            {
+                state = await conversationStore.EnsureActiveSessionIdAsync(numeroCliente);
+            }
+        }
+
         // Sincronizar ficha CRM del contacto en SQLite (reinicia flag de inactividad)
         await conversationStore.UpsertContactOnIncomingMessageAsync(numeroCliente, item.ProfileName, userPreview, incrementUnread: true);
 
@@ -271,7 +293,17 @@ public sealed class WebhookMessageProcessor(
             await conversationStore.MarkInactivityNudgeSentAsync(numeroCliente);
             await whatsAppClient.SendTextAsync(numeroCliente, cierreMsg);
             await conversationStore.UpdateContactLastMessageAsync(numeroCliente, cierreMsg, resetUnread: false);
+            await conversationStore.StartNewSessionAsync(numeroCliente, reason: "client_farewell");
             Console.WriteLine($"[CIERRE RÁPIDO] Para: {numeroCliente} (0 tokens)");
+            return;
+        }
+
+        // 4c. Solicitud directa de asesor humano -> avisar transferencia ANTES de pausar IA (0 tokens)
+        if (!esAsesora && message.Type == "text" && options.DirectHumanRequestRegex.IsMatch(textoConsulta))
+        {
+            await conversationStore.SaveMessageAsync(numeroCliente, "user", textoConsulta);
+            await handoffService.PauseForDirectHumanRequestAsync(state, textoParaHandoff);
+            Console.WriteLine($"[TRASPASO DIRECTO ASESOR] Para: {numeroCliente} (0 tokens)");
             return;
         }
 
@@ -285,21 +317,31 @@ public sealed class WebhookMessageProcessor(
             savedMediaUrl,
             savedMediaType);
 
+        var hasSessionClosedTag = Regex.IsMatch(respuestaBrutaIa, @"\[\[SESION_CERRADA\]\]", RegexOptions.IgnoreCase);
         var refMatch = Regex.Match(respuestaBrutaIa, @"\[\[(?:PROFORMA_BORRADOR|PROFORMA_REF):\s*([^\]]+)\]\]", RegexOptions.IgnoreCase);
-        var respuestaCliente = Regex.Replace(respuestaBrutaIa, @"\[\[(?:PROFORMA_BORRADOR|PROFORMA_REF):[^\]]*\]\]", string.Empty, RegexOptions.IgnoreCase).Trim();
+        var respuestaCliente = Regex.Replace(respuestaBrutaIa, @"\[\[(?:PROFORMA_BORRADOR|PROFORMA_REF):[^\]]*\]\]|\[\[SESION_CERRADA\]\]", string.Empty, RegexOptions.IgnoreCase).Trim();
         if (string.IsNullOrWhiteSpace(respuestaCliente))
         {
-            respuestaCliente = "Hemos registrado su proforma pendiente de revisión. Nuestro equipo comercial validará disponibilidad y condiciones para remitírsela a la brevedad.";
+            respuestaCliente = hasSessionClosedTag && !refMatch.Success
+                ? "Muchas gracias por comunicarse con *Power ElectriMK*. Quedamos a su disposición. Que tenga un excelente día."
+                : "Listo, registramos su proforma. Un asesor comercial revisará existencias y le enviará el documento con precios por este mismo chat en breve. ¿Desea agregar algún otro material mientras tanto?";
         }
 
         // 5b. Si el modelo incluyó marcador [[PROFORMA_BORRADOR:...]], generar PDF ANTES de responder (garantía anti-mentira)
         string? createdDraftQuoteNo = null;
         if (refMatch.Success && !esAsesora)
         {
-            createdDraftQuoteNo = await quotationService.TryCreatePendingDraftAsync(state, refMatch.Groups[1].Value);
+            createdDraftQuoteNo = await quotationService.TryCreatePendingDraftAsync(
+                state,
+                refMatch.Groups[1].Value,
+                allowCrossSessionContinuation: isIntentionalContinuation);
             if (string.IsNullOrWhiteSpace(createdDraftQuoteNo))
             {
-                respuestaCliente = "Hemos registrado sus datos y requerimiento. Nuestro equipo comercial validará la referencia y le remitirá la proforma formal a la brevedad.";
+                respuestaCliente = "Listo, registramos sus datos y requerimiento. Un asesor comercial revisará existencias y le enviará la proforma formal con precios por este mismo chat en breve.";
+            }
+            else
+            {
+                await conversationStore.MarkInactivityNudgeSentAsync(numeroCliente);
             }
             await conversationStore.SaveMessageAsync(numeroCliente, "model", respuestaCliente);
         }
@@ -311,6 +353,13 @@ public sealed class WebhookMessageProcessor(
         Console.WriteLine($"[RESPUESTA GEMINI] Para: {numeroCliente} - Respuesta: {respuestaCliente}");
         await whatsAppClient.SendTextAsync(numeroCliente, respuestaCliente);
         await conversationStore.UpdateContactLastMessageAsync(numeroCliente, respuestaCliente, resetUnread: false);
+
+        if (hasSessionClosedTag && !refMatch.Success && !esAsesora)
+        {
+            await conversationStore.MarkInactivityNudgeSentAsync(numeroCliente);
+            await conversationStore.StartNewSessionAsync(numeroCliente, reason: "ai_farewell");
+            return;
+        }
 
         // 6. Evaluar traspaso a la Ing. Kely (evitar alerta duplicada si ya se envió borrador PDF al asesor)
         if (!esAsesora && string.IsNullOrWhiteSpace(createdDraftQuoteNo))

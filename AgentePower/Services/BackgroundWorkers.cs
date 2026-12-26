@@ -85,7 +85,7 @@ public sealed class InactivityNudgeWorker(
     ILogger<InactivityNudgeWorker> logger) : BackgroundService
 {
     private const string NudgeMessage =
-        "Estimado cliente, seguimos atentos a su requerimiento en *Power ElectriMK*.\n\nSi desea retomar su consulta o continuar con la cotización en otro momento, puede escribirnos nuevamente por este medio cuando guste.";
+        "Seguimos atentos a su consulta en *Power ElectriMK*. Cuando guste retomar su cotización, puede escribirnos por este mismo chat.";
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -114,6 +114,24 @@ public sealed class InactivityNudgeWorker(
                     {
                         var state = await conversationStore.GetConversationStateAsync(num);
                         if (!state.BotActive) continue;
+
+                        var isClosedOrPendingStage =
+                            string.Equals(state.Stage, "won", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(state.Stage, "lost", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(state.Stage, "negotiation", StringComparison.OrdinalIgnoreCase) ||
+                            (state.HandoffReason?.StartsWith("Proforma pendiente", StringComparison.OrdinalIgnoreCase) ?? false);
+                        if (isClosedOrPendingStage)
+                        {
+                            await conversationStore.MarkInactivityNudgeSentAsync(num);
+                            continue;
+                        }
+
+                        var pendingQuotes = await quotationStore.GetPendingApprovalQuotationsAsync(num, limit: 1);
+                        if (pendingQuotes.Count > 0)
+                        {
+                            await conversationStore.MarkInactivityNudgeSentAsync(num);
+                            continue;
+                        }
 
                         var sent = await whatsAppClient.SendTextAsync(num, NudgeMessage);
                         if (sent)

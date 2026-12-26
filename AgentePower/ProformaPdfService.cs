@@ -34,7 +34,8 @@ public record ProformaRequest(
     string? ParentQuoteNumber = null,
     string Origin = "asesor",
     decimal IvaRate = 15m,
-    string ActorType = "advisor"
+    string ActorType = "advisor",
+    string? SessionId = null
 );
 
 public record ProformaTotals(

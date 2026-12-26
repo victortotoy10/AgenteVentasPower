@@ -10,6 +10,34 @@ public sealed class HandoffService(
     IWhatsAppClient whatsAppClient,
     AgentOptions options)
 {
+    public async Task PauseForDirectHumanRequestAsync(ConversationState previousState, string customerMessage)
+    {
+        var numero = previousState.CustomerNumber;
+        const string transferMessage =
+            "Entendido. Le transferimos de inmediato con un asesor comercial de *Power ElectriMK*, quien le atenderá por este mismo chat en breve.";
+        var targetStage = string.Equals(previousState.Stage, "negotiation", StringComparison.OrdinalIgnoreCase)
+            ? "negotiation"
+            : "quote_requested";
+
+        await whatsAppClient.SendTextAsync(numero, transferMessage);
+        await conversationStore.SaveMessageAsync(numero, "model", transferMessage);
+        await conversationStore.UpdateContactLastMessageAsync(numero, transferMessage, resetUnread: false);
+        await conversationStore.MarkInactivityNudgeSentAsync(numero);
+
+        await conversationStore.SetConversationStateAsync(
+            numero,
+            botActive: false,
+            priority: "high",
+            stage: targetStage,
+            handoffReason: "Solicitud directa de asesor humano",
+            markNotified: true);
+
+        var hist = await conversationStore.GetRecentHistoryAsync(numero, limit: 10);
+        var resumen = BuildDeterministicSummary(hist, customerMessage);
+        var updated = await conversationStore.GetConversationStateAsync(numero);
+        await NotifyAdvisorAsync(updated, "Solicitud directa de asesor humano", resumen, isPaused: true, isClosingSignal: false);
+    }
+
     public async Task EvaluateAndNotifyAsync(
         ConversationState previousState,
         string customerMessage,
@@ -70,6 +98,20 @@ public sealed class HandoffService(
 
         if (isImmediatePause)
         {
+            if (upgradingToPause && !triggerCircuitBreaker)
+            {
+                var transferMessage = isClosingSignal
+                    ? "Hemos transferido su confirmación a un asesor comercial de *Power ElectriMK*, quien continuará atendiéndole por este mismo chat en breve."
+                    : isProjectDocument
+                        ? "Hemos transferido su documento a un asesor comercial de *Power ElectriMK*, quien revisará el listado y le atenderá por este mismo chat en breve."
+                        : "Hemos transferido su consulta a un asesor comercial de *Power ElectriMK*, quien le atenderá por este mismo chat en breve.";
+
+                await whatsAppClient.SendTextAsync(numero, transferMessage);
+                await conversationStore.SaveMessageAsync(numero, "model", transferMessage);
+                await conversationStore.UpdateContactLastMessageAsync(numero, transferMessage, resetUnread: false);
+                await conversationStore.MarkInactivityNudgeSentAsync(numero);
+            }
+
             await conversationStore.SetConversationStateAsync(
                 numero,
                 botActive: false,

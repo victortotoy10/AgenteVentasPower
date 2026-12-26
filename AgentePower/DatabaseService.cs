@@ -32,7 +32,8 @@ public record QuotationRecord(
     int Version = 1,
     string Origin = "asesor",
     double IvaRate = 15.0,
-    string UpdatedAt = ""
+    string UpdatedAt = "",
+    string SessionId = ""
 );
 
 public record QuotationStatusHistoryRecord(
@@ -68,7 +69,12 @@ public record ConversationState(
     string? LostReason = null,
     DateTime? LastMessageAt = null,
     DateTime? SettingsUpdatedAt = null,
-    string AssignedAdvisor = ""
+    string AssignedAdvisor = "",
+    string ClientRuc = "",
+    string ClientCity = "",
+    string ActiveSessionId = "",
+    DateTime? ContextResetAt = null,
+    long ContextResetAfterMessageId = 0
 );
 
 public record PendingLeadInfo(
@@ -187,6 +193,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             CREATE INDEX IF NOT EXISTS idx_products_family ON ProductsCatalog (Family);
             CREATE INDEX IF NOT EXISTS idx_products_series ON ProductsCatalog (Series);
             CREATE INDEX IF NOT EXISTS idx_products_code ON ProductsCatalog (Code);
+            CREATE INDEX IF NOT EXISTS idx_products_code_nocase ON ProductsCatalog (Code COLLATE NOCASE);
 
             -- 4. Tabla Virtual FTS5 (Full-Text Search) con BM25 para Técnicos
             CREATE VIRTUAL TABLE IF NOT EXISTS Products_FTS USING fts5(
@@ -313,7 +320,10 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             "ALTER TABLE ProductsCatalog ADD COLUMN PriceUpdatedAt DATETIME;",
             "ALTER TABLE ProductSearchAnalytics ADD COLUMN CustomerUuid TEXT;",
             "ALTER TABLE Contacts ADD COLUMN LostReason TEXT;",
-            "ALTER TABLE Contacts ADD COLUMN ClosedAt DATETIME;"
+            "ALTER TABLE Contacts ADD COLUMN ClosedAt DATETIME;",
+            "ALTER TABLE ConversationSettings ADD COLUMN ActiveSessionId TEXT DEFAULT '';",
+            "ALTER TABLE ConversationSettings ADD COLUMN ContextResetAt DATETIME;",
+            "ALTER TABLE ConversationSettings ADD COLUMN ContextResetAfterMessageId INTEGER DEFAULT 0;"
         })
         {
             try
@@ -387,6 +397,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 ClientCity TEXT,
                 ClientAddress TEXT,
                 IvaRate REAL NOT NULL DEFAULT 15.0,
+                SessionId TEXT DEFAULT '',
                 CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
                 UpdatedAt DATETIME
             );
@@ -412,7 +423,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             "ALTER TABLE Quotations ADD COLUMN ValidUntil DATETIME;",
             "ALTER TABLE Quotations ADD COLUMN ParentQuoteId INTEGER;",
             "ALTER TABLE Quotations ADD COLUMN Version INTEGER DEFAULT 1;",
-            "ALTER TABLE Quotations ADD COLUMN Origin TEXT DEFAULT 'asesor';"
+            "ALTER TABLE Quotations ADD COLUMN Origin TEXT DEFAULT 'asesor';",
+            "ALTER TABLE Quotations ADD COLUMN SessionId TEXT DEFAULT '';"
         })
         {
             try
@@ -473,8 +485,6 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             backfillCmd.ExecuteNonQuery();
         }
         catch { }
-
-        MigrateQuotationsToThreeStates(connection);
 
         using var advisorSchemaCmd = connection.CreateCommand();
         advisorSchemaCmd.CommandText = """
@@ -539,6 +549,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         """;
         advisorSchemaCmd.ExecuteNonQuery();
 
+        // Ejecutar migración a 3 estados después de crear Advisors y Quotations (BUG-010)
+        MigrateQuotationsToThreeStates(connection);
+
         foreach (var alterSubSql in new[]
         {
             "ALTER TABLE ProductSubstitutes ADD COLUMN ApprovalStatus TEXT NOT NULL DEFAULT 'approved';",
@@ -560,7 +573,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         }
 
         var primaryAdv = AgentOptions.NormalizeEcuadorPhone(
-            Environment.GetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER") ?? "593998089908");
+            Environment.GetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER") ?? "");
         var supervisors = AgentOptions.ParsePhoneSet(Environment.GetEnvironmentVariable("SUPERVISOR_WHATSAPP_NUMBERS"));
         var extraAdvisors = AgentOptions.ParsePhoneSet(Environment.GetEnvironmentVariable("ADDITIONAL_ADVISOR_NUMBERS"));
         var advMax = double.TryParse(Environment.GetEnvironmentVariable("ADVISOR_MAX_DISCOUNT_PCT"), NumberStyles.Any, CultureInfo.InvariantCulture, out var pAdv) && pAdv >= 0
@@ -895,7 +908,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                        COALESCE(SearchCount, 0), COALESCE(Price, 0.0), COALESCE(Stock, 0), COALESCE(Unit, 'Unid.'),
                        COALESCE(SubstituteCode, ''), COALESCE(PriceUpdatedAt, '')
                 FROM ProductsCatalog
-                WHERE UPPER(Code) = @Code
+                WHERE Code = @Code COLLATE NOCASE
                 LIMIT 1;
             """;
             cmd.Parameters.AddWithValue("@Code", cleanCode);
@@ -1539,7 +1552,12 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     c.LostReason,
                     c.LastMessageAt,
                     s.UpdatedAt,
-                    COALESCE(c.AssignedAdvisor, '')
+                    COALESCE(c.AssignedAdvisor, ''),
+                    COALESCE(c.ClientRuc, ''),
+                    COALESCE(c.ClientCity, ''),
+                    COALESCE(s.ActiveSessionId, ''),
+                    s.ContextResetAt,
+                    COALESCE(s.ContextResetAfterMessageId, 0)
                 FROM (SELECT @CustomerNumber AS Num) base
                 LEFT JOIN Contacts c ON c.CustomerNumber = base.Num
                 LEFT JOIN ConversationSettings s ON s.CustomerNumber = base.Num
@@ -1563,6 +1581,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 var lastNotified = ParseUtc(reader, 6);
                 var lastMessageAt = ParseUtc(reader, 9);
                 var settingsUpdatedAt = ParseUtc(reader, 10);
+                var contextResetAt = ParseUtc(reader, 15);
                 return new ConversationState(
                     CustomerNumber: customerNumber,
                     BotActive: reader.GetInt32(0) != 0,
@@ -1576,7 +1595,12 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     LostReason: reader.IsDBNull(8) ? null : reader.GetString(8),
                     LastMessageAt: lastMessageAt,
                     SettingsUpdatedAt: settingsUpdatedAt,
-                    AssignedAdvisor: reader.IsDBNull(11) ? "" : reader.GetString(11)
+                    AssignedAdvisor: reader.IsDBNull(11) ? "" : reader.GetString(11),
+                    ClientRuc: reader.IsDBNull(12) ? "" : reader.GetString(12),
+                    ClientCity: reader.IsDBNull(13) ? "" : reader.GetString(13),
+                    ActiveSessionId: reader.IsDBNull(14) ? "" : reader.GetString(14),
+                    ContextResetAt: contextResetAt,
+                    ContextResetAfterMessageId: reader.IsDBNull(16) ? 0 : reader.GetInt64(16)
                 );
             }
         }
@@ -1612,14 +1636,10 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 VALUES (@CustomerNumber, 1, 'normal', 0);
 
                 UPDATE ConversationSettings
-                SET InactivityNudgeSent = 0,
-                    UpdatedAt = CURRENT_TIMESTAMP
-                WHERE CustomerNumber = @CustomerNumber;
-
-                UPDATE ConversationSettings
                 SET BotActive = COALESCE(@BotActive, BotActive),
                     Priority = COALESCE(@Priority, Priority),
                     InternalNotes = COALESCE(@InternalNotes, InternalNotes),
+                    InactivityNudgeSent = CASE WHEN @BotActive = 1 THEN 0 ELSE InactivityNudgeSent END,
                     HandoffReason = CASE
                         WHEN @BotActive = 1 THEN NULL
                         ELSE COALESCE(@HandoffReason, HandoffReason)
@@ -1806,7 +1826,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         string origin = "asesor",
         double ivaRate = 15.0,
         string actorType = "advisor",
-        string? actorName = null)
+        string? actorName = null,
+        string? sessionId = null)
     {
         try
         {
@@ -1869,13 +1890,13 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     CustomerNumber, CustomerName, TotalAmount, Status, ItemsJson,
                     QuoteNumber, Subtotal, Discount, IvaAmount, PaymentTerms,
                     DeliveryNote, AdvisorName, PdfPath, ClientRuc, ClientCity, ClientAddress,
-                    ValidityDays, ValidUntil, ParentQuoteId, Version, Origin, IvaRate, CreatedAt, UpdatedAt
+                    ValidityDays, ValidUntil, ParentQuoteId, Version, Origin, IvaRate, SessionId, CreatedAt, UpdatedAt
                 )
                 VALUES (
                     @CustomerNumber, @CustomerName, @TotalAmount, @Status, @ItemsJson,
                     @QuoteNumber, @Subtotal, @Discount, @IvaAmount, @PaymentTerms,
                     @DeliveryNote, @AdvisorName, @PdfPath, @ClientRuc, @ClientCity, @ClientAddress,
-                    @ValidityDays, datetime('now', '+' || CAST(@ValidityDays AS TEXT) || ' days'), @ParentQuoteId, @Version, @Origin, @IvaRate, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                    @ValidityDays, datetime('now', '+' || CAST(@ValidityDays AS TEXT) || ' days'), @ParentQuoteId, @Version, @Origin, @IvaRate, @SessionId, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
                 );
                 SELECT last_insert_rowid();
             """;
@@ -1900,6 +1921,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             insCmd.Parameters.AddWithValue("@Version", safeVersion);
             insCmd.Parameters.AddWithValue("@Origin", safeOrigin);
             insCmd.Parameters.AddWithValue("@IvaRate", safeIvaRate);
+            insCmd.Parameters.AddWithValue("@SessionId", (sessionId ?? string.Empty).Trim());
 
             var id = Convert.ToInt32(await insCmd.ExecuteScalarAsync() ?? 0);
 
@@ -1992,8 +2014,17 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     GROUP BY CustomerNumber
                 ) last ON last.MaxId = ch.Id
                 LEFT JOIN ConversationSettings cs ON cs.CustomerNumber = ch.CustomerNumber
+                LEFT JOIN Contacts c ON c.CustomerNumber = ch.CustomerNumber
                 WHERE COALESCE(cs.BotActive, 1) = 1
                   AND COALESCE(cs.InactivityNudgeSent, 0) = 0
+                  AND COALESCE(c.Stage, 'lead') NOT IN ('won', 'lost', 'negotiation')
+                  AND COALESCE(cs.HandoffReason, '') NOT LIKE 'Proforma pendiente%'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM Quotations q
+                      WHERE q.CustomerNumber = ch.CustomerNumber
+                        AND LOWER(COALESCE(q.Status, '')) = 'pendiente'
+                  )
                   AND ch.Role = 'model'
                   AND ch.CreatedAt <= datetime('now', '-' || CAST(@MinMinutes AS TEXT) || ' minutes')
                   AND ch.CreatedAt >= datetime('now', '-120 minutes')
@@ -2075,9 +2106,90 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     }
 
     /// <summary>
-    /// Recupera los últimos N mensajes para la ventana de contexto de memoria.
+    /// Inicia una nueva sesión conversacional avanzando el puntero de corte sin borrar ChatHistory.
     /// </summary>
-    public async Task<List<ChatRecord>> GetRecentHistoryAsync(string customerNumber, int limit = 6)
+    public async Task<ConversationState> StartNewSessionAsync(string customerNumber, string reason = "manual")
+    {
+        var newSessionId = Guid.NewGuid().ToString("N")[..12];
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+
+            long maxId = 0;
+            await using (var maxCmd = connection.CreateCommand())
+            {
+                maxCmd.CommandText = "SELECT COALESCE(MAX(Id), 0) FROM ChatHistory WHERE CustomerNumber = @Num;";
+                maxCmd.Parameters.AddWithValue("@Num", customerNumber);
+                maxId = Convert.ToInt64(await maxCmd.ExecuteScalarAsync() ?? 0);
+            }
+
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                INSERT OR IGNORE INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, DealValue, UnreadCount, LastMessageAt)
+                VALUES (@Num, @DefaultName, '', 'whatsapp', 'lead', 'Kely Pacalla', 0.0, 0, CURRENT_TIMESTAMP);
+
+                INSERT OR IGNORE INTO ConversationSettings (CustomerNumber, BotActive, Priority, InactivityNudgeSent, ActiveSessionId, ContextResetAt, ContextResetAfterMessageId)
+                VALUES (@Num, 1, 'normal', 0, @SessionId, CURRENT_TIMESTAMP, @MaxId);
+
+                UPDATE ConversationSettings
+                SET ActiveSessionId = @SessionId,
+                    ContextResetAt = CURRENT_TIMESTAMP,
+                    ContextResetAfterMessageId = @MaxId,
+                    UpdatedAt = CURRENT_TIMESTAMP
+                WHERE CustomerNumber = @Num;
+            """;
+            cmd.Parameters.AddWithValue("@Num", customerNumber);
+            cmd.Parameters.AddWithValue("@DefaultName", $"Cliente {customerNumber}");
+            cmd.Parameters.AddWithValue("@SessionId", newSessionId);
+            cmd.Parameters.AddWithValue("@MaxId", maxId);
+            await cmd.ExecuteNonQueryAsync();
+
+            Console.WriteLine($"[SESIÓN REINICIADA] Cliente: {customerNumber} | Sesión: {newSessionId} | Corte Id>{maxId} | Motivo: {reason}");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ERROR SESIÓN RESET] No se pudo reiniciar sesión para '{customerNumber}': {ex.Message}");
+        }
+
+        return await GetConversationStateAsync(customerNumber);
+    }
+
+    /// <summary>
+    /// Asegura que el contacto tenga un ActiveSessionId asignado sin alterar el puntero de corte existente.
+    /// </summary>
+    public async Task<ConversationState> EnsureActiveSessionIdAsync(string customerNumber)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            var candidateId = Guid.NewGuid().ToString("N")[..12];
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                INSERT OR IGNORE INTO ConversationSettings (CustomerNumber, BotActive, Priority, InactivityNudgeSent, ActiveSessionId, ContextResetAfterMessageId)
+                VALUES (@Num, 1, 'normal', 0, @SessionId, 0);
+
+                UPDATE ConversationSettings
+                SET ActiveSessionId = @SessionId,
+                    UpdatedAt = CURRENT_TIMESTAMP
+                WHERE CustomerNumber = @Num
+                  AND (ActiveSessionId IS NULL OR TRIM(ActiveSessionId) = '');
+            """;
+            cmd.Parameters.AddWithValue("@Num", customerNumber);
+            cmd.Parameters.AddWithValue("@SessionId", candidateId);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO SESIÓN INIT] No se pudo asegurar ActiveSessionId para '{customerNumber}': {ex.Message}");
+        }
+
+        return await GetConversationStateAsync(customerNumber);
+    }
+
+    /// <summary>
+    /// Recupera los últimos N mensajes para la ventana de contexto de memoria (opcionalmente acotada por Id).
+    /// </summary>
+    public async Task<List<ChatRecord>> GetRecentHistoryAsync(string customerNumber, int limit = 6, long? afterMessageId = null, long? beforeOrEqualMessageId = null)
     {
         var list = new List<ChatRecord>();
         try
@@ -2090,12 +2202,16 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     SELECT Id, Role, Message, MediaUrl, MediaType, CreatedAt
                     FROM ChatHistory
                     WHERE CustomerNumber = @CustomerNumber
-                    ORDER BY CreatedAt DESC, Id DESC
+                      AND (@AfterId IS NULL OR Id > @AfterId)
+                      AND (@BeforeOrEqualId IS NULL OR Id <= @BeforeOrEqualId)
+                    ORDER BY Id DESC
                     LIMIT @Limit
                 ) sub
-                ORDER BY CreatedAt ASC, Id ASC;
+                ORDER BY Id ASC;
             """;
             cmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
+            cmd.Parameters.AddWithValue("@AfterId", afterMessageId.HasValue ? afterMessageId.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@BeforeOrEqualId", beforeOrEqualMessageId.HasValue ? beforeOrEqualMessageId.Value : DBNull.Value);
             cmd.Parameters.AddWithValue("@Limit", limit);
             cmd.Prepare();
 
@@ -2162,7 +2278,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         Version: reader.GetInt32(20),
         Origin: reader.IsDBNull(21) ? "asesor" : reader.GetString(21),
         IvaRate: reader.IsDBNull(22) ? 15.0 : reader.GetDouble(22),
-        UpdatedAt: reader.IsDBNull(23) ? "" : reader.GetString(23)
+        UpdatedAt: reader.IsDBNull(23) ? "" : reader.GetString(23),
+        SessionId: reader.IsDBNull(24) ? "" : reader.GetString(24)
     );
 
     private const string QuotationSelectColumns = """
@@ -2189,7 +2306,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         COALESCE(Version, 1),
         COALESCE(Origin, 'asesor'),
         COALESCE(IvaRate, 15.0),
-        COALESCE(UpdatedAt, CreatedAt, '')
+        COALESCE(UpdatedAt, CreatedAt, ''),
+        COALESCE(SessionId, '')
     """;
 
     /// <summary>

@@ -28,6 +28,7 @@ public sealed class BotResumeService(
             if (action == "closed")
             {
                 await conversationStore.MarkInactivityNudgeSentAsync(customerNumber);
+                await conversationStore.StartNewSessionAsync(customerNumber, reason: "resume_closed");
             }
             return (true, action, replyText);
         }

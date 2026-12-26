@@ -1,0 +1,184 @@
+using AgentePower;
+using Xunit;
+
+namespace AgentePower.Tests;
+
+public class DatabaseServiceTests : IDisposable
+{
+    private readonly string _tempDbPath;
+    private readonly string? _prevAdvisorNumber;
+    private readonly DatabaseService _db;
+
+    public DatabaseServiceTests()
+    {
+        _prevAdvisorNumber = Environment.GetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER");
+        Environment.SetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER", "593999000200");
+        _tempDbPath = Path.Combine(Path.GetTempPath(), $"pemk_test_{Guid.NewGuid():N}.db");
+        // Inicialización real sobre BD SQLite 100% vacía (valida cierre de BUG-010)
+        _db = new DatabaseService(_tempDbPath);
+    }
+
+    public void Dispose()
+    {
+        Environment.SetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER", _prevAdvisorNumber);
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        foreach (var suffix in new[] { "", "-wal", "-shm" })
+        {
+            var p = _tempDbPath + suffix;
+            if (File.Exists(p))
+            {
+                try { File.Delete(p); } catch { }
+            }
+        }
+    }
+
+    [Fact(DisplayName = "CU-001-EE-1-PP-2: Busqueda exacta y FTS5 BM25 encuentran productos reales del catalogo")]
+    public async Task SearchAndExactLookup_FindsSeededProducts()
+    {
+        var exact = await _db.GetProductByCodeAsync("A9F74116");
+        Assert.NotNull(exact);
+        Assert.Equal("Schneider Electric", exact!.Brand);
+
+        var hits = await _db.SearchProductsAsync("breaker 16A Schneider", limit: 5, customerNumber: "593999000100");
+        Assert.NotEmpty(hits);
+        Assert.Contains(hits, p => p.Code == "A9F74116");
+    }
+
+    [Fact(DisplayName = "CU-007-EE-2-PP-1: Busqueda de codigo inexistente retorna coleccion vacia sin excepcion")]
+    public async Task SearchNonExistentCode_ReturnsEmpty()
+    {
+        var exact = await _db.GetProductByCodeAsync("ZX-99999-NOEXISTE");
+        Assert.Null(exact);
+
+        var hits = await _db.SearchProductsAsync("ZX99999NOEXISTE", limit: 5);
+        Assert.Empty(hits);
+    }
+
+    [Fact(DisplayName = "CU-001-EE-1-PP-6: Deduplicacion idempotente wamid evita doble procesamiento")]
+    public async Task TryMarkMessageProcessedAsync_IsIdempotent()
+    {
+        const string wamid = "wamid.HBgMNTkzOTgxNzE2OTI1FQIAERgSMTIz";
+        Assert.True(await _db.TryMarkMessageProcessedAsync(wamid, "593999000100"));
+        Assert.False(await _db.TryMarkMessageProcessedAsync(wamid, "593999000100"));
+    }
+
+    [Fact(DisplayName = "CU-004-EE-1-PP-2: Ciclo de vida 3 estados (pendiente -> aprobado -> anulado) y trazabilidad inmutable")]
+    public async Task QuotationThreeStateLifecycle_RecordsHistoryAndUpdatesDealValue()
+    {
+        await _db.UpsertContactOnIncomingMessageAsync("593999000100", "Constructora Norte", "Cotizacion", true);
+
+        var (qid, quoteNo) = await _db.CreateQuotationRecordAsync(
+            customerNumber: "593999000100",
+            customerName: "Constructora Norte",
+            status: "pendiente",
+            itemsJson: "[{\"code\":\"A9F74116\",\"name\":\"Breaker\",\"quantity\":2,\"unitPrice\":10.0,\"unit\":\"Unid.\"}]",
+            subtotal: 20.0,
+            discount: 0.0,
+            ivaAmount: 3.0,
+            totalAmount: 23.0,
+            paymentTerms: "CONTADO",
+            deliveryNote: "INMEDIATO",
+            advisorName: null,
+            clientRuc: "0993400509001",
+            clientCity: "GUAYAQUIL",
+            clientAddress: "N/A",
+            origin: "sistema",
+            actorType: "ia");
+
+        Assert.True(qid > 0);
+        var approved = await _db.TryTransitionQuotationStatusAsync(
+            quoteNumber: quoteNo,
+            expectedStatus: "pendiente",
+            newStatus: "aprobado",
+            advisorName: "Kely Pacalla",
+            actorType: "advisor",
+            actorName: "Kely Pacalla");
+        Assert.True(approved);
+
+        // Segunda transicion desde 'pendiente' debe fallar (proteccion de concurrencia)
+        Assert.False(await _db.TryTransitionQuotationStatusAsync(quoteNo, "pendiente", "aprobado"));
+
+        var openDeal = await _db.RecalculateOpenDealValueAsync("593999000100");
+        Assert.Equal(23.0, openDeal);
+
+        var cancel = await _db.CancelQuotationAsync(quoteNo, "client_not_interested", "Cliente pospuso obra", "advisor", "Kely Pacalla");
+        Assert.True(cancel.Success);
+
+        var history = await _db.GetQuotationStatusHistoryByNumberAsync(quoteNo);
+        Assert.Equal(3, history.Count);
+        Assert.Equal("anulado", history[0].ToStatus);
+        Assert.Equal("client_not_interested", history[0].ReasonCode);
+    }
+
+    [Fact(DisplayName = "CU-012-EE-1-PP-1: Expiracion automatica anula proformas vencidas y recalcula DealValue")]
+    public async Task ExpireOverdueQuotationsAsync_CancelsExpiredAndRefreshesDeal()
+    {
+        await _db.UpsertContactOnIncomingMessageAsync("593999000199", "Cliente Demo", "Hola", true);
+        var (_, quoteNo) = await _db.CreateQuotationRecordAsync(
+            customerNumber: "593999000199",
+            customerName: "Cliente Demo",
+            status: "aprobado",
+            itemsJson: "[{\"code\":\"A9F74116\",\"name\":\"Breaker\",\"quantity\":1,\"unitPrice\":100.0,\"unit\":\"Unid.\"}]",
+            subtotal: 100.0,
+            discount: 0.0,
+            ivaAmount: 15.0,
+            totalAmount: 115.0,
+            paymentTerms: "CONTADO",
+            deliveryNote: "INMEDIATO",
+            advisorName: "Kely Pacalla",
+            clientRuc: "0993400509001",
+            clientCity: "GUAYAQUIL",
+            clientAddress: "N/A");
+
+        // Forzar ValidUntil al pasado
+        await using (var conn = new Microsoft.Data.Sqlite.SqliteConnection(_db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE Quotations SET ValidUntil = '2025-01-01 00:00:00' WHERE QuoteNumber = @No;";
+            cmd.Parameters.AddWithValue("@No", quoteNo);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var expiredCount = await _db.ExpireOverdueQuotationsAsync();
+        Assert.Equal(1, expiredCount);
+
+        var updated = await _db.GetQuotationByNumberAsync(quoteNo);
+        Assert.Equal("anulado", updated!.Status);
+
+        var deal = await _db.RecalculateOpenDealValueAsync("593999000199");
+        Assert.Equal(0.0, deal);
+    }
+
+    [Fact(DisplayName = "CU-006-EE-1-PP-1: Control de asesores autorizados y auditoria en CommandAuditLog")]
+    public async Task AdvisorAuthorizationAndAudit_PersistsCorrectly()
+    {
+        var unknown = await _db.GetAuthorizedAdvisorAsync("593900000000");
+        Assert.Null(unknown);
+
+        var primary = await _db.GetAuthorizedAdvisorAsync("593999000200");
+        Assert.NotNull(primary);
+        Assert.True(primary!.IsActive);
+
+        await _db.RecordCommandAuditAsync(primary.PhoneNumber, primary.Name, primary.Role, "/ver", "/ver 202612000001", "593999000100", "202612000001", true, "OK");
+    }
+
+    [Fact(DisplayName = "CU-010-EE-1-PP-1: Telemetria de demanda usa CustomerUuid seudonimizado (LOPDP)")]
+    public async Task RecordSearchTelemetryAsync_StoresPseudonymousUuid()
+    {
+        var product = await _db.GetProductByCodeAsync("A9F74116");
+        Assert.NotNull(product);
+
+        await _db.RecordSearchTelemetryAsync(new[] { product! }, "breaker 16A", "593999000100");
+        var top = await _db.GetTopDemandedProductsAsync(5);
+        Assert.NotEmpty(top);
+
+        await using var conn = new Microsoft.Data.Sqlite.SqliteConnection(_db.ConnectionString);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT CustomerUuid FROM ProductSearchAnalytics LIMIT 1;";
+        var uuid = cmd.ExecuteScalar()?.ToString();
+        Assert.False(string.IsNullOrWhiteSpace(uuid));
+        Assert.DoesNotContain("593999000100", uuid!);
+    }
+}
