@@ -1,0 +1,70 @@
+@startuml
+title Diagrama de Infraestructura y Despliegue — Power Electrimk
+
+skinparam dpi 150
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "DejaVu Sans"
+skinparam defaultFontSize 11
+skinparam roundcorner 6
+skinparam arrowColor #2C3E50
+skinparam arrowThickness 1.3
+skinparam noteBackgroundColor #FFF9E6
+skinparam noteBorderColor #D4AC0D
+
+skinparam nodeBackgroundColor #F4F7FA
+skinparam nodeBorderColor #1B4F72
+skinparam cloudBackgroundColor #FDF2E9
+skinparam cloudBorderColor #AF601A
+skinparam databaseBackgroundColor #EAFAF1
+skinparam databaseBorderColor #1E8449
+skinparam artifactBackgroundColor #EBF5FB
+skinparam artifactBorderColor #2874A6
+
+node "Clientes Finales" as clientes {
+  actor "Cliente Técnico\n(WhatsApp Móvil / Web)" as cli
+}
+
+node "Estación Comercial" as estacion {
+  actor "Asesor Comercial /\nGerente de Ventas" as adv
+  node "Navegador Web\n(HTTPS TLS 1.3)" as browser
+  adv --> browser
+}
+
+cloud "Servicios Externos en la Nube" as ext {
+  node "Meta WhatsApp Cloud API\ngraph.facebook.com/v20.0" as meta
+  node "Google Gemini API\ngemini-2.5-flash\n(fallback: gemini-flash-lite-latest)" as gemini
+}
+
+node "AWS EC2 t2.micro — Ubuntu 24.04.5 LTS\n(1 vCPU, 1 GB RAM, 750 h/mes Free Tier)" as aws {
+  node "Proxy Inverso Nginx\nCertbot Let's Encrypt (TLS 1.3)\nPuerto 443 -> Localhost" as nginx {
+    artifact "agente.powerelectrimk.com" as dom_api
+    artifact "crm.powerelectrimk.com" as dom_crm
+  }
+
+  node "systemd: agenteventas.service\nRuntime .NET 8 / Kestrel (:5252)" as dotnet {
+    artifact "AgentePower.dll\n(API Webhook + IA + QuestPDF)" as api_art
+  }
+
+  node "systemd / PM2: pmk-crm.service\nNode.js / Next.js 16 (:3000)" as nextjs {
+    artifact "Power ElectriMK CRM\n(App Router + React 19 + API)" as crm_art
+  }
+
+  database "SQLite 3 (Modo WAL)\nagente_ventas.db\n(-wal / -shm)\n42,087 SKUs | 32 marcas" as sqlite
+  folder "Almacenamiento Local\nproformas/ (*.pdf)\nmedia/YYYYMM/*.*" as storage
+}
+
+cli <--> meta : Mensajería WhatsApp\n(Texto, Foto, Audio, PDF/XLSX)
+meta --> dom_api : POST /api/whatsapp/webhook\n(HMAC-SHA256)
+dom_api --> api_art : Proxy HTTP :5252
+api_art --> meta : POST /messages\n(Bearer Token TLS 1.3)
+api_art <--> gemini : Inferencia HTTPS\n(JSON / Multimodal)
+
+browser <--> dom_crm : HTTPS TLS 1.3\n(Cookie HttpOnly pmk_session)
+dom_crm --> crm_art : Proxy HTTP :3000
+
+crm_art --> api_art : HTTP Interno (:5252)\nHeader X-Api-Key
+api_art <--> sqlite : Microsoft.Data.Sqlite\n(WAL, busy_timeout=5000)
+crm_art <--> sqlite : better-sqlite3\n(WAL, busy_timeout=5000)
+api_art <--> storage : Lectura/Escritura segura\n(Traversal Guard)
+@enduml

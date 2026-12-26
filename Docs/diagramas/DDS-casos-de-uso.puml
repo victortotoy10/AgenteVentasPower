@@ -1,0 +1,62 @@
+@startuml
+title Diagrama de Casos de Uso — Sistema AgentePower + CRM Comercial (CU-001 a CU-012)
+left to right direction
+
+skinparam dpi 150
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "DejaVu Sans"
+skinparam defaultFontSize 11
+skinparam roundcorner 6
+skinparam arrowColor #2C3E50
+skinparam arrowThickness 1.3
+skinparam noteBackgroundColor #FFF9E6
+skinparam noteBorderColor #D4AC0D
+
+skinparam usecaseBackgroundColor #EBF5FB
+skinparam usecaseBorderColor #1B4F72
+skinparam rectangleBorderColor #566573
+
+actor "Cliente Técnico\n(WhatsApp)" as cli
+actor "Asesor Comercial" as adv
+actor "Supervisor /\nGerente de Ventas" as sup
+actor "Sistema Automático\n(Workers / Jobs)" as sys
+
+rectangle "Sistema Integrado Power Electrimk (AgentePower + CRM Web)" {
+  usecase "CU-001: Consultar catálogo técnico\ny recibir asesoría con RAG" as cu01
+  usecase "CU-002: Procesar imagen, audio\ny documento de proyecto" as cu02
+  usecase "CU-003: Generar proforma borrador\nPDF determinista" as cu03
+  usecase "CU-004: Aprobar, reemitir o anular\nproforma (CRM / WhatsApp)" as cu04
+  usecase "CU-005: Gestionar relevo humano\n(Handoff y Reactivación IA)" as cu05
+  usecase "CU-006: Ejecutar comandos rápidos\npor WhatsApp (/)" as cu06
+  usecase "CU-007: Administrar catálogo,\nvigencia y sustitutos" as cu07
+  usecase "CU-008: Gestionar embudo Kanban\ny cierre de ventas" as cu08
+  usecase "CU-009: Administrar directorio\nde clientes" as cu09
+  usecase "CU-010: Visualizar analítica y\ntelemetría de demanda" as cu10
+  usecase "CU-011: Autenticar y controlar\nacceso RBAC en CRM" as cu11
+  usecase "CU-012: Expirar proformas vencidas\ny enviar seguimiento" as cu12
+}
+
+cli --> cu01
+cli --> cu02
+cli --> cu03
+cli --> cu05
+
+adv --> cu04
+adv --> cu05
+adv --> cu06
+adv --> cu08
+adv --> cu09
+adv --> cu11
+
+sup --> cu04
+sup --> cu05
+sup --> cu06
+sup --> cu07
+sup --> cu08
+sup --> cu09
+sup --> cu10
+sup --> cu11
+
+sys --> cu12
+@enduml

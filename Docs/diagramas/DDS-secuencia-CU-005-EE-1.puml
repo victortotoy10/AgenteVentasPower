@@ -1,0 +1,48 @@
+@startuml
+title CU-005-EE-1: Relevo Humano (Handoff), Respuesta CRM y Reactivación IA
+
+skinparam dpi 150
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "DejaVu Sans"
+skinparam defaultFontSize 11
+skinparam roundcorner 6
+skinparam arrowColor #2C3E50
+skinparam arrowThickness 1.3
+skinparam noteBackgroundColor #FFF9E6
+skinparam noteBorderColor #D4AC0D
+
+autonumber
+
+actor "Cliente Técnico" as cli
+participant "HandoffService" as hf
+participant "CRM Bandeja\n(InboxWorkspace)" as inbox
+participant "CRM API\n(/api/conversations/[num])" as capi
+participant "AgentePower\n(BotResumeService)" as brs
+participant "GeminiAiAgentService" as gem
+participant "DatabaseService\n(SQLite WAL)" as db
+participant "WhatsAppCloudClient" as wa
+actor "Asesor Comercial" as adv
+
+cli -> hf : "Necesito crédito a 60 días"
+hf -> db : SetConversationStateAsync(BotActive=false, priority="high")
+hf -> wa : SendTextAsync(advPhone, alerta + link CRM)
+wa --> adv : Notificación inmediata
+
+adv -> inbox : Abre chat en /?chat={num} y responde
+inbox -> capi : POST /api/conversations/{num}
+capi -> db : SaveMessageAsync(role="agent") + BotActive=0
+capi -> wa : Envía respuesta manual a WhatsApp
+wa --> cli : Mensaje del asesor humano
+
+... Más tarde: asesor reactiva Bot IA ...
+adv -> inbox : Clic en "Bot Gemini Activo" / "Seguimiento IA"
+inbox -> capi : POST /api/conversations/{num}/resume-bot
+capi -> brs : POST /api/conversations/{num}/resume-bot (X-Api-Key)
+brs -> db : SetConversationStateAsync(BotActive=true)
+brs -> gem : GenerateResumeReplyAsync(num, forceFollowup)
+gem -> db : Lee últimos 12 mensajes + <contexto_crm>
+gem --> brs : Seguimiento breve citando proforma vigente
+brs -> wa : SendTextAsync(num, replyText)
+wa --> cli : Seguimiento contextualizado
+@enduml

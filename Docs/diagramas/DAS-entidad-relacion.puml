@@ -1,0 +1,212 @@
+@startuml
+title Diagrama Entidad-Relación — Base de Datos SQLite WAL Compartida
+
+skinparam dpi 150
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "DejaVu Sans"
+skinparam defaultFontSize 11
+skinparam roundcorner 6
+skinparam arrowColor #2C3E50
+skinparam arrowThickness 1.3
+skinparam noteBackgroundColor #FFF9E6
+skinparam noteBorderColor #D4AC0D
+
+skinparam entityBackgroundColor #F4F9F4
+skinparam entityBorderColor #1E8449
+skinparam entityHeaderBackgroundColor #D5F5E3
+
+entity "ProductsCatalog" as pc {
+  * Id : INTEGER <<PK>>
+  --
+  * Code : TEXT <<UNIQUE>>
+  * Brand : TEXT
+  * BusinessLine : TEXT
+  * Family : TEXT
+  Series : TEXT
+  * Name : TEXT
+  Description : TEXT
+  TechnicalSpecs : TEXT
+  Application : TEXT
+  Status : TEXT
+  Price : REAL
+  Stock : INTEGER
+  Unit : TEXT
+  SubstituteCode : TEXT
+  PriceUpdatedAt : DATETIME
+  SearchCount : INTEGER
+  LastQueriedAt : DATETIME
+}
+
+entity "Products_FTS <<FTS5>>" as fts {
+  * rowid : INTEGER <<FK -> ProductsCatalog.Id>>
+  --
+  Code, Name, Brand, BusinessLine
+  Family, Series, Description
+  TechnicalSpecs, Application
+}
+
+entity "ProductSubstitutes" as ps {
+  * Id : INTEGER <<PK>>
+  --
+  * ProductCode : TEXT <<UQ1>>
+  * SubstituteCode : TEXT <<UQ1>>
+  RelationType : TEXT
+  ApprovalStatus : TEXT
+  TechnicalNote : TEXT
+  CreatedBy / ReviewedBy : TEXT
+  CreatedAt / ReviewedAt : DATETIME
+}
+
+entity "ProductSubstituteEvents" as pse {
+  * Id : INTEGER <<PK>>
+  --
+  * SubstituteId : INTEGER <<FK>>
+  ProductCode : TEXT
+  SubstituteCode : TEXT
+  Action : TEXT
+  ActorUsername / ActorRole : TEXT
+  DetailsJson : TEXT
+  CreatedAt : DATETIME
+}
+
+entity "ProductSearchAnalytics" as psa {
+  * Id : INTEGER <<PK>>
+  --
+  * ProductCode : TEXT
+  * Brand : TEXT
+  * Family : TEXT
+  Series : TEXT
+  * QueryTerm : TEXT
+  CustomerNumber : TEXT
+  CustomerUuid : TEXT
+  CreatedAt : DATETIME
+}
+
+entity "Contacts" as ct {
+  * Id : INTEGER <<PK>>
+  --
+  * CustomerNumber : TEXT <<UNIQUE>>
+  * Name : TEXT
+  Company : TEXT
+  ClientRuc / Ruc : TEXT
+  ClientCity / City : TEXT
+  Email / Address : TEXT
+  Channel : TEXT
+  Stage : TEXT
+  AssignedAdvisor : TEXT
+  DealValue : REAL
+  UnreadCount : INTEGER
+  LostReason : TEXT
+  LastMessage : TEXT
+  LastMessageAt / ClosedAt : DATETIME
+  DeletedAt : DATETIME
+}
+
+entity "ConversationSettings" as cs {
+  * CustomerNumber : TEXT <<PK, FK>>
+  --
+  BotActive : INTEGER
+  Priority : TEXT
+  InternalNotes : TEXT
+  HandoffReason : TEXT
+  LastNotifiedAt : DATETIME
+  InactivityNudgeSent : INTEGER
+  ActiveSessionId : TEXT
+  ContextResetAt : DATETIME
+  ContextResetAfterMessageId : INTEGER
+  UpdatedAt : DATETIME
+}
+
+entity "ChatHistory" as ch {
+  * Id : INTEGER <<PK>>
+  --
+  * CustomerNumber : TEXT <<FK>>
+  * Role : TEXT
+  * Message : TEXT
+  MediaUrl : TEXT
+  MediaType : TEXT
+  CreatedAt : DATETIME
+}
+
+entity "ProcessedWebhookMessages" as pwm {
+  * MessageId : TEXT <<PK>>
+  --
+  CustomerNumber : TEXT
+  ProcessedAt : DATETIME
+}
+
+entity "Quotations" as qt {
+  * Id : INTEGER <<PK>>
+  --
+  QuoteNumber : TEXT
+  * CustomerNumber : TEXT <<FK>>
+  CustomerName : TEXT
+  * Status : TEXT
+  * ItemsJson : TEXT
+  Subtotal / Discount : REAL
+  IvaAmount / IvaRate : REAL
+  * TotalAmount : REAL
+  ValidityDays : INTEGER
+  ValidUntil : DATETIME
+  ParentQuoteId : INTEGER <<FK>>
+  Version : INTEGER
+  Origin : TEXT
+  AdvisorName : TEXT
+  SaleOutcome : TEXT
+  SaleClosedAt : DATETIME
+  SaleLostReason : TEXT
+  SessionId : TEXT
+  CreatedAt / UpdatedAt : DATETIME
+}
+
+entity "QuotationStatusHistory" as qsh {
+  * Id : INTEGER <<PK>>
+  --
+  * QuotationId : INTEGER <<FK>>
+  FromStatus : TEXT
+  * ToStatus : TEXT
+  * ActorType : TEXT
+  * ActorName : TEXT
+  ReasonCode : TEXT
+  ReasonNote : TEXT
+  CreatedAt : DATETIME
+}
+
+entity "Advisors" as adv {
+  * PhoneNumber : TEXT <<PK>>
+  --
+  * Name : TEXT
+  Role : TEXT
+  MaxDiscountPercent : REAL
+  IsActive : INTEGER
+  CreatedAt : DATETIME
+}
+
+entity "CommandAuditLog" as cal {
+  * Id : INTEGER <<PK>>
+  --
+  * AdvisorPhone : TEXT <<FK>>
+  AdvisorName / AdvisorRole : TEXT
+  * Command : TEXT
+  RawText : TEXT
+  TargetCustomer : TEXT
+  QuoteNumber : TEXT
+  Success : INTEGER
+  ResultSummary : TEXT
+  CreatedAt : DATETIME
+}
+
+pc ||--|| fts : "triggers sync"
+pc ||--o{ ps : "tiene sustitutos"
+ps ||--o{ pse : "audita cambios"
+pc ||--o{ psa : "registra demanda"
+
+ct ||--|| cs : "configuración sesión"
+ct ||--o{ ch : "historial"
+ct ||--o{ qt : "proformas"
+qt ||--o{ qsh : "trazabilidad 3 estados"
+qt |o--o{ qt : "ParentQuoteId (versiones)"
+adv ||--o{ cal : "auditoría comandos"
+ct ||--o{ pwm : "idempotencia wamid"
+@enduml

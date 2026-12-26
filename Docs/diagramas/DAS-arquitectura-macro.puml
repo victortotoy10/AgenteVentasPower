@@ -1,0 +1,71 @@
+@startuml
+title Diagrama de Arquitectura Macro — Componentes (ARQ-01 a ARQ-09)
+
+skinparam dpi 150
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "DejaVu Sans"
+skinparam defaultFontSize 11
+skinparam roundcorner 6
+skinparam arrowColor #2C3E50
+skinparam arrowThickness 1.3
+skinparam noteBackgroundColor #FFF9E6
+skinparam noteBorderColor #D4AC0D
+
+skinparam componentBackgroundColor #EBF5FB
+skinparam componentBorderColor #1B4F72
+skinparam packageBackgroundColor #F8F9FA
+skinparam packageBorderColor #7F8C8D
+skinparam databaseBackgroundColor #EAFAF1
+skinparam databaseBorderColor #1E8449
+
+actor "Cliente Técnico\n(WhatsApp)" as cli
+actor "Asesor / Gerente\n(Web & WhatsApp)" as adv
+
+package "Módulo Web CRM (Next.js 16 — :3000)" as pkg_crm {
+  component "ARQ-07\nInterfaz Web CRM\n(Bandeja /, Pipeline /pipeline,\nProformas /proformas, Cierre,\nClientes, Analítica, Login)" as arq07
+  component "ARQ-08\nBackend API & Seguridad RBAC CRM\n(src/proxy.ts, src/lib/auth.ts,\nsrc/lib/db.ts, src/app/api/*)" as arq08
+}
+
+package "Microservicio AgentePower (.NET 8 — :5252)" as pkg_api {
+  component "ARQ-01\nGateway HTTP y Seguridad\n(Program.cs, SecurityService,\nHMAC-SHA256, RateLimit, Zero-Disk)" as arq01
+  component "ARQ-02\nOrquestación Asíncrona y Workers\n(WebhookProcessingQueue, QueueWorker,\nWebhookMessageProcessor, NudgeWorker)" as arq02
+  component "ARQ-03\nMotor IA y RAG Determinista\n(GeminiAiAgentService,\nCatalogSynonyms, FTS5 BM25)" as arq03
+  component "ARQ-04\nCompuerta Financiera y PDF\n(QuotationApprovalService,\nProformaPdfService / QuestPDF)" as arq04
+  component "ARQ-05\nRelevo Humano y Comandos\n(HandoffService, BotResumeService,\nAdvisorCommandService)" as arq05
+  component "ARQ-06\nPersistencia y Media Local\n(DatabaseService, LocalMediaStorageService)" as arq06
+  component "ARQ-09\nConectores Externos\n(WhatsAppCloudClient, SDK GoogleAI)" as arq09
+}
+
+database "SQLite WAL Compartida\nagente_ventas.db\n+ FTS5 + proformas/ + media/" as db
+
+cloud "Meta WhatsApp\nCloud API v20+" as meta
+cloud "Google Gemini API\n(2.5 Flash)" as gemini
+
+cli <--> meta
+adv <--> meta : Comandos /
+adv <--> arq07 : HTTPS
+
+meta --> arq01 : Webhook POST
+arq01 --> arq02 : Encola wamid único
+arq02 --> arq03 : Texto / Imagen / Audio / Doc
+arq02 --> arq05 : Handoff / Comandos /
+arq03 --> arq04 : Marcador PROFORMA_BORRADOR
+arq04 --> arq09 : Envío PDF aprobado
+arq05 --> arq04 : /aprobar, /rechazar
+arq05 --> arq09 : Alertas / Respuestas
+arq03 <--> arq09 : Inferencia Multimodal
+
+arq03 --> arq06 : Consulta FTS5 / B-Tree
+arq04 --> arq06 : CRUD Quotations / History
+arq05 --> arq06 : Estado BotActive / Auditoría
+arq02 --> arq06 : ChatHistory / Idempotencia
+arq06 <--> db
+
+arq07 <--> arq08 : REST / Cookie pmk_session
+arq08 <--> db : better-sqlite3 (WAL)
+arq08 --> arq01 : HTTP + X-Api-Key\n(/api/proforma/*, /enviar-media,\n/resume-bot, /media/*)
+
+arq09 <--> meta : HTTPS Bearer
+arq09 <--> gemini : HTTPS API Key
+@enduml

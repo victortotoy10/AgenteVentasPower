@@ -1,0 +1,119 @@
+@startuml
+title Diagrama de Clases y Módulos — Power ElectriMK CRM (Next.js 16 / TypeScript)
+
+skinparam dpi 150
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "DejaVu Sans"
+skinparam defaultFontSize 11
+skinparam roundcorner 6
+skinparam arrowColor #2C3E50
+skinparam arrowThickness 1.3
+skinparam noteBackgroundColor #FFF9E6
+skinparam noteBorderColor #D4AC0D
+
+skinparam classBackgroundColor #FDF6EC
+skinparam classBorderColor #9C640C
+skinparam classHeaderBackgroundColor #FDEBD0
+
+class SessionProxy <<src/proxy.ts>> {
+  + proxy(request : NextRequest) : NextResponse
+  + PUBLIC_PATHS : Set<string>
+}
+
+class AuthModule <<src/lib/auth.ts>> {
+  + SESSION_COOKIE_NAME : string = "pmk_session"
+  + getAuthConfig() : AuthConfig
+  + createSessionToken(user) : Promise<token, session>
+  + verifySessionToken(token) : Promise<SessionUser?>
+  + verifyCredentials(user, pass) : SessionUser?
+  + resolveCommercialActor(req) : CommercialActor
+  + isAdminRole(role) : boolean
+}
+
+class DatabaseModule <<src/lib/db.ts>> {
+  + db : BetterSqlite3.Database
+  + initDatabase() : void
+  + recordQuotationStatusChange(db, params) : void
+  + recalculateContactOpenDealValue(db, num) : number
+  + expireOverdueQuotationsAndRefreshDeals(db, opts) : object
+}
+
+class ProformaServer <<src/lib/proforma-server.ts>> {
+  + getQuotationByNumberOrId(rawKey) : Quotation?
+  + getQuotationStatusHistory(id) : Entry[]
+  + getParentQuoteSummary(parentId) : object?
+  + getCustomerWindow24h(num) : Window24hStatus
+}
+
+class ProformaQuery <<src/lib/proforma-query.ts>> {
+  + executeFlatProformaQuery(params) : ProformaListResponseData
+}
+
+class ProformaNormalize <<src/lib/proforma-normalize.ts>> {
+  + normalizeDocumentStatus(status) : ProformaDocumentStatus
+  + normalizeAdvisorName(name) : string
+}
+
+class InboxWorkspace <<components/inbox>> {
+  + ConversationList
+  + ChatThread
+  + ChatComposer
+  + LeadDetailsPanel
+  + ProductPickerModal
+}
+
+class ProformasWorkspace <<components/proformas>> {
+  + ProformaEditorPage
+  + CancelProformaModal
+  + CatalogProductSearchModal
+  + HeaderTooltip
+}
+
+class KanbanBoard <<components/pipeline>> {
+  + LeadCard
+  + dragDropStageUpdate()
+}
+
+class CierreVentasWorkspace <<components/cierre>> {
+  + listPendingApprovedQuotes()
+  + markSaleOutcome(won | lost)
+}
+
+class ClientsWorkspace <<components/clients>> {
+  + ClientFormModal
+  + DeleteClientModal
+}
+
+class StatsOverview <<components/dashboard>> {
+  + renderKpiBento()
+  + renderStageDistribution()
+  + renderAdvisorPerformance()
+}
+
+class "CRM Domain Types" as types <<src/types/crm.ts>> {
+  + Contact
+  + Message
+  + Product
+  + Quotation
+  + QuotationStatusHistoryEntry
+  + PipelineSummary
+  + DashboardStats
+}
+
+SessionProxy --> AuthModule
+InboxWorkspace ..> DatabaseModule : "/api/conversations/*"
+ProformasWorkspace ..> ProformaQuery : "/api/proforma"
+ProformasWorkspace ..> ProformaServer : "/api/proforma/[quoteNumber]"
+KanbanBoard ..> DatabaseModule : "/api/pipeline"
+CierreVentasWorkspace ..> DatabaseModule : "/api/cierre-ventas"
+ClientsWorkspace ..> DatabaseModule : "/api/clients"
+StatsOverview ..> DatabaseModule : "/api/stats"
+ProformaServer --> DatabaseModule
+ProformaQuery --> ProformaNormalize
+ProformaQuery --> DatabaseModule
+ProformaServer ..> types
+InboxWorkspace ..> types
+ProformasWorkspace ..> types
+KanbanBoard ..> types
+@enduml

@@ -1,0 +1,49 @@
+@startuml
+title CU-001-EE-1: Consulta Exitosa por Código/Atributos con RAG Determinista
+
+skinparam dpi 150
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "DejaVu Sans"
+skinparam defaultFontSize 11
+skinparam roundcorner 6
+skinparam arrowColor #2C3E50
+skinparam arrowThickness 1.3
+skinparam noteBackgroundColor #FFF9E6
+skinparam noteBorderColor #D4AC0D
+
+autonumber
+
+actor "Cliente Técnico\n(WhatsApp)" as cli
+participant "Meta Cloud API" as meta
+participant "Program.cs\n(/api/whatsapp/webhook)" as wh
+participant "SecurityService" as sec
+participant "WebhookProcessingQueue\n& Worker" as q
+participant "GeminiAiAgentService" as gem
+participant "DatabaseService\n(SQLite WAL + FTS5)" as db
+participant "Google Gemini API" as llm
+participant "WhatsAppCloudClient" as wa
+
+cli -> meta : "Necesito 5 breakers Schneider 1P 16A"
+meta -> wh : POST /api/whatsapp/webhook\n(X-Hub-Signature-256)
+wh -> sec : ValidateMetaSignature(bytes, sig, secret)
+sec --> wh : true (HMAC válido)
+wh -> db : TryMarkMessageProcessedAsync(wamid, num)
+db --> wh : true (nuevo mensaje)
+wh -> q : EnqueueAsync(WebhookWorkItem)
+wh --> meta : 200 OK (inmediato)
+
+q -> gem : AskGeminiAsync(num, texto)
+gem -> sec : ValidateInput(num, texto)
+sec --> gem : IsSafe = true
+gem -> db : SearchProductsAsync(texto, limit=5)
+db --> gem : [A9F74116, Acti9 1P 16A, Price>0]
+gem -> llm : GenerateContent(SystemPrompt + GroundTruth)
+llm --> gem : Respuesta técnica (sin precios)
+gem -> sec : ValidateOutput(num, salida, canaryToken)
+sec --> gem : CleanText (sin fuga Canary)
+gem -> db : SaveMessageAsync(user / model)
+gem --> wa : SendTextAsync(num, CleanText)
+wa -> meta : POST /messages (Bearer)
+meta --> cli : Respuesta verificable (< 4.0 s)
+@enduml

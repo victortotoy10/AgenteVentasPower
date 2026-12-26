@@ -155,11 +155,11 @@ Consistencia y celeridad de consulta de inventario técnico y control de obsoles
 - Matriz de extracción y vigencia de catálogo. \\
 \addlinespace[2pt]
 \textbf{Sistematización P2:} \newline
-¿Cómo diseñar una arquitectura ligera en .NET 8 que integre WhatsApp, Gemini y SQLite preservando la memoria conversacional y mitigando la contención de escritura? &
+¿Cómo diseñar una arquitectura ligera (.NET 8 + CRM web Next.js 16) que integre WhatsApp, Gemini y SQLite WAL preservando la memoria conversacional, el relevo humano y la gestión de proformas? &
 \textbf{Objetivo Específico 2 (O2):} \newline
-Implementar un prototipo de microservicio en .NET 8 con persistencia SQLite WAL, serialización asíncrona de escrituras, verificación HMAC-SHA256, deduplicación y WhatsApp Cloud API. &
+Implementar una solución en .NET 8 y CRM web Next.js 16 con SQLite WAL, verificación HMAC-SHA256, deduplicación, comandos de asesor, proformas PDF en tres estados y WhatsApp Cloud API. &
 \textbf{Hipótesis Específica 2 (H2):} \newline
-La arquitectura asíncrona en .NET 8 con cola de serialización procesa webhooks concurrentes sin bloqueos de contención y con memoria de proceso $< 250$~MB. &
+La arquitectura asíncrona en .NET 8 junto al CRM web sobre SQLite WAL procesa webhooks y gestión comercial concurrente sin bloqueos de contención y con memoria de proceso .NET $< 250$~MB. &
 \textbf{Variable Dependiente 2 (VD2):} \newline
 \textit{Dimensión Eficiencia de Recursos:} \newline
 Huella computacional, seguridad de webhooks y concurrencia del servicio backend. &
@@ -209,64 +209,19 @@ Certeza técnica, inmutabilidad de precios y celeridad de respuesta de cotizaci�
 
 En la Figura \ref{fig:arquitectura_completa} se ilustra la arquitectura de componentes y el flujo secuencial de procesamiento de mensajes del agente conversacional, detallando la interacción entre los servicios externos de mensajería e inferencia y la infraestructura de cómputo local en la nube. La arquitectura incorpora cuatro salvaguardas críticas de ingeniería de software:
 \begin{itemize}
-    \item \textbf{Autenticación criptográfica e idempotencia:} Middleware en .NET 8 que valida la firma \textit{X-Hub-Signature-256} mediante HMAC-SHA256 antes de enrutar el payload, y verifica el identificador único del mensaje (\textit{wamid}) contra una tabla de deduplicación en SQLite con caché en memoria (TTL de 5 minutos) para descartar reintentos duplicados de WhatsApp.
-    \item \textbf{Mitigación de contención en SQLite (Single-Writer):} Canal asíncrono en memoria (\textit{Channel<T>}) con semáforo de exclusión mutua (\textit{SemaphoreSlim}) para serializar todas las transacciones de escritura (persistencia de sesión y trazas), garantizando cero excepciones de contención (\textit{SQLITE\_BUSY}) ante ráfagas concurrentes.
-    \item \textbf{Compuerta determinista de cálculo financiero:} El modelo generativo actúa estrictamente como extractor semántico de requerimientos; los cálculos de precios unitarios, descuentos comerciales y del IVA al 15\% son ejecutados exclusivamente por código determinista en C\#, inyectando una cotización inmutable que el LLM no puede alterar.
-    \item \textbf{Inspección segura en memoria (Zero Disk):} Procesamiento en memoria RAM de documentos de requerimientos (.xlsx, .csv, .pdf) con neutralización de inyección de fórmulas y prevención de entidades externas XML (XXE).
+    \item \textbf{Autenticación criptográfica e idempotencia:} Middleware en .NET 8 que valida la firma \textit{X-Hub-Signature-256} mediante HMAC-SHA256 (\textit{fail-closed}) antes de enrutar el payload, y verifica el identificador único del mensaje (\textit{wamid}) contra la tabla de deduplicación \textit{ProcessedWebhookMessages} en SQLite para descartar reintentos duplicados de WhatsApp.
+    \item \textbf{Mitigación de contención en SQLite (WAL compartido):} Canal asíncrono en memoria (\textit{Channel$<$T$>$}) con semáforos por cliente (\textit{SemaphoreSlim}) en .NET 8, y configuración homogénea de modo WAL y \textit{busy\_timeout} de 5\,000~ms en \textit{AgentePower} y en el módulo CRM web (\textit{better-sqlite3}) para evitar excepciones de bloqueo ante acceso simultáneo.
+    \item \textbf{Compuerta determinista de cálculo financiero:} El modelo generativo actúa estrictamente como extractor semántico de requerimientos; los cálculos de precios unitarios, descuentos comerciales (con tope RBAC 20\% asesor / 50\% supervisor) y del IVA son ejecutados exclusivamente por código determinista en C\# (\textit{ProformaPdfService}), generando PDFs oficiales en tres estados (\textit{pendiente}, \textit{aprobado}, \textit{anulado}) con trazabilidad inmutable en \textit{QuotationStatusHistory}.
+    \item \textbf{Inspección segura en memoria (Zero Disk) y RBAC CRM:} Procesamiento en memoria RAM de documentos de requerimientos (.xlsx, .csv, .pdf) con neutralización de inyección de fórmulas y prevención XXE, complementado con autenticación HMAC-SHA256 mediante cookie \textit{HttpOnly} (\textit{pmk\_session}) y proxy de autorización en el CRM web.
 \end{itemize}
 
-\begin{landscape}
 \begin{figure}[H]
     \centering
-    \caption{Arquitectura integral del agente inteligente para la atención comercial con recuperación local de catálogos}
+    \caption{Arquitectura integral del agente inteligente y módulo CRM web para Power Electrimk}
     \label{fig:arquitectura_completa}
-    \begin{tikzpicture}[
-        node distance=1.6cm,
-        caja/.style={rectangle, rounded corners=3pt, draw=blue!70!black, fill=blue!8,
-                     text width=3.4cm, minimum height=1.65cm, align=center, font=\small},
-        datos/.style={cylinder, shape border rotate=90, aspect=0.25, draw=green!50!black,
-                      fill=green!8, text width=3.0cm, minimum height=1.65cm, align=center, font=\small},
-        ext/.style={rectangle, draw=orange!80!black, fill=orange!10, text width=3.2cm,
-                    minimum height=1.65cm, align=center, font=\small},
-        flecha/.style={-{Stealth[length=2.5mm]}, thick},
-        etq/.style={font=\fontsize{6.5}{7.5}\selectfont, fill=white, inner sep=1.2pt}
-    ]
-        % Actores y servicios de borde
-        \node[ext] (cliente) {\textbf{Cliente técnico}\\WhatsApp Web/Móvil\\Consulta o fotografía};
-        \node[ext, right=of cliente] (meta) {\textbf{WhatsApp Cloud API}\\Meta Graph API v20+\\Webhook oficial};
-        \node[caja, right=of meta] (nginx) {\textbf{Proxy inverso Nginx}\\Certbot TLS 1.3\\{\fontsize{6.5}{7.5}\selectfont agente.powerelectrimk.com}};
-        \node[caja, right=of nginx] (api) {\textbf{Servicio .NET 8}\\Runtime Kestrel :5252\\Systemd: agenteventas};
-        \node[ext, right=of api] (gemini) {\textbf{Google Gemini API}\\Inferencia Flash\\Free Tier / Pay-per-use};
-
-        % Almacenamiento local
-        \node[caja, below=1.8cm of api] (rag) {\textbf{Recuperación Local}\\Búsqueda determinista SQL\\por código y atributos};
-        \node[datos, left=1.3cm of rag] (cat) {\textbf{SQLite (WAL)}\\Catálogo 2,166 SKUs\\8 marcas líderes};
-        \node[datos, right=1.3cm of rag] (hist) {\textbf{SQLite (WAL)}\\Historial de chat\\Sesión y prospectos};
-
-        % Flujo de mensajes
-        \draw[flecha] (cliente) -- node[etq, above=2pt] {Mensaje de texto} (meta);
-        \draw[flecha] (meta) -- node[etq, above=2pt] {POST Webhook} (nginx);
-        \draw[flecha] (nginx) -- node[etq, above=2pt] {Proxy :5252} (api);
-        
-        % Comunicación bidireccional API <-> Gemini
-        \draw[flecha] ([yshift=0.3cm]api.east) -- node[etq, above=2pt] {Prompt Ground Truth} ([yshift=0.3cm]gemini.west);
-        \draw[flecha] ([yshift=-0.3cm]gemini.west) -- node[etq, below=2pt] {Respuesta contextual} ([yshift=-0.3cm]api.east);
-
-        % Comunicación API <-> RAG y Bases de Datos
-        \draw[flecha] (api) -- node[etq, right=2pt] {Extracción entidades} (rag);
-        \draw[flecha] (rag) -- node[etq, above=2pt] {Búsqueda SQL} (cat);
-        \draw[flecha, <->] (rag) -- node[etq, above=2pt] {Sesión (6 turnos)} (hist);
-        
-        % Envío de respuesta a WhatsApp
-        \draw[flecha, dashed] (api.north) to[bend right=22] node[etq, above=2pt] {POST /messages (Cotización verificada)} (meta.north);
-
-        % Envolvente de servidor AWS EC2
-        \node[draw=gray!80, dashed, rounded corners=5pt, fit=(nginx)(api)(rag)(cat)(hist), inner sep=0.45cm,
-              label={[font=\footnotesize\bfseries, gray!80]below:Instancia de Nube (AWS EC2 t2.micro --- Ubuntu 24.04.5 LTS --- Capa Gratuita 750 h/mes)}] {};
-    \end{tikzpicture}
-    \notatabla{Diagrama arquitectónico del flujo de ejecución desacoplado entre el webhook de mensajería, el backend en .NET 8, el almacenamiento local embebido y el servicio de inferencia en la nube.}
+    \includegraphics[width=0.92\textwidth]{diagramas/DAS-arquitectura-macro.png}
+    \notatabla{Diagrama arquitectónico integral (PlantUML) que articula el microservicio AgentePower (.NET 8), el módulo CRM web (Next.js 16), la base de datos SQLite WAL compartida y los servicios externos de mensajería e inferencia. Los diagramas formales PlantUML (infraestructura, macro, micro, ER y estados) constan en el documento DAS (ABET).}
 \end{figure}
-\end{landscape}
 
 % -------------------------------------------------------------------------
 % ANEXO 4: REPOSITORIO DE CÓDIGO ABIERTO Y TRANSPARENCIA DE DATOS (ABET IV.3)
@@ -276,7 +231,7 @@ En la Figura \ref{fig:arquitectura_completa} se ilustra la arquitectura de compo
 En estricto cumplimiento con el criterio de evaluación ABET IV.3 (Ética, Impacto y Reproducibilidad en Ingeniería), se formaliza el compromiso de acceso abierto a los artefactos de investigación:
 
 \begin{enumerate}
-    \item \textbf{Repositorio de código fuente:} Todo el código fuente del microservicio backend, los scripts de migración y estructuración de catálogos y las herramientas de benchmarking automatizado serán gestionados y publicados en el repositorio institucional público de GitHub:
+    \item \textbf{Repositorio de código fuente:} Todo el código fuente del microservicio backend (\textit{AgentePower}), el módulo CRM web (\textit{Power ElectriMK CRM}), los diagramas PlantUML, los scripts de estructuración de catálogos y la documentación técnica ABET (Actividad N.\textsuperscript{o} 11) son gestionados y publicados en el repositorio institucional:
     \begin{center}
         \url{https://github.com/vtotoy/agente-ventas-power}
     \end{center}

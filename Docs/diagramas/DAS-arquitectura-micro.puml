@@ -1,0 +1,117 @@
+@startuml
+title Diagrama de Arquitectura Micro — Interfaces DIP/ISP y Puente HTTP Interno
+
+skinparam dpi 150
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "DejaVu Sans"
+skinparam defaultFontSize 11
+skinparam roundcorner 6
+skinparam arrowColor #2C3E50
+skinparam arrowThickness 1.3
+skinparam noteBackgroundColor #FFF9E6
+skinparam noteBorderColor #D4AC0D
+
+top to bottom direction
+skinparam packageBackgroundColor #F8F9FA
+skinparam packageBorderColor #566573
+skinparam interfaceBackgroundColor #FEF9E7
+skinparam interfaceBorderColor #B7950B
+skinparam componentBackgroundColor #EBF5FB
+skinparam componentBorderColor #21618C
+skinparam nodesep 22
+skinparam ranksep 34
+
+package "AgentePower (.NET 8) — Inyección de Dependencias (ISP/DIP)" as pkg_api {
+  package "Orquestación" as pkg_orq {
+    component "WebhookMessageProcessor" as wmp
+    component "AdvisorCommandService" as acs
+    component "HandoffService" as hfs
+    component "QuotationApprovalService" as qas
+    component "BotResumeService" as brs
+  }
+
+  package "Contratos / Interfaces (ISP)" as pkg_if {
+    interface "ICatalogStore" as icat
+    interface "IConversationStore" as iconv
+    interface "IQuotationStore" as iquo
+    interface "IAdvisorStore" as iadv
+    interface "ISecurityService" as isec
+    interface "IAiAgentService" as iai
+    interface "IProformaPdfService" as ipdf
+    interface "IWhatsAppClient" as iwa
+    interface "IMediaStorageService" as imed
+  }
+
+  package "Implementaciones Concretas" as pkg_impl {
+    component "DatabaseService" as dbs
+    component "SecurityService" as secs
+    component "GeminiAiAgentService" as gem
+    component "ProformaPdfService" as pdfs
+    component "WhatsAppCloudClient" as wac
+    component "LocalMediaStorageService" as lms
+  }
+
+  wmp --> acs
+  wmp --> hfs
+  wmp --> qas
+  wmp --> iai
+  wmp --> isec
+  wmp --> imed
+  wmp --> iwa
+
+  acs --> qas
+  acs --> brs
+  acs --> iadv
+  acs --> iconv
+  acs --> iquo
+  acs --> iwa
+
+  qas --> icat
+  qas --> iconv
+  qas --> iquo
+  qas --> ipdf
+  qas --> iwa
+
+  brs --> iconv
+  brs --> iai
+  brs --> iwa
+
+  gem --> icat
+  gem --> iconv
+  gem --> iquo
+  gem --> isec
+  gem --> imed
+
+  icat <|.. dbs
+  iconv <|.. dbs
+  iquo <|.. dbs
+  iadv <|.. dbs
+  isec <|.. secs
+  iai <|.. gem
+  ipdf <|.. pdfs
+  iwa <|.. wac
+  imed <|.. lms
+}
+
+package "Power ElectriMK CRM (Next.js 16) — Flujo Interno" as pkg_crm {
+  component "src/proxy.ts\n(Verifica cookie pmk_session)" as prx
+  component "src/lib/auth.ts\n(HMAC-SHA256 / RBAC)" as auth
+  component "Route Handlers\n/api/proforma, /pipeline, /cierre-ventas,\n/clients, /conversations, /stats" as rh
+  component "proforma-server.ts\nproforma-query.ts\nproforma-normalize.ts" as plib
+  component "src/lib/db.ts\n(better-sqlite3 WAL)" as crmdb
+
+  prx -right-> auth
+  prx --> rh
+  rh -right-> auth : resolveCommercialActor()
+  rh --> plib
+  rh --> crmdb
+  plib --> crmdb
+}
+
+pkg_api -[hidden]down-> pkg_crm
+pkg_impl -[hidden]down-> prx
+rh ..up.> qas : POST /api/proforma/enviar\n/{quoteNumber}/aprobar|anular\n(Header: X-Api-Key)
+rh ..up.> brs : POST /api/conversations/{num}/resume-bot
+rh ..up.> wac : POST /api/whatsapp/enviar-media
+@enduml

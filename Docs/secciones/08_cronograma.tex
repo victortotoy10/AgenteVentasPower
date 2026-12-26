@@ -11,51 +11,50 @@ El desarrollo del proyecto de titulación se estructurará a lo largo de un per�
 
 \begin{table}[H]
 \centering
-\caption{Cronograma de hitos del programa de titulación}
+\caption{Cronograma de hitos oficiales del período académico 69}
 \label{tab:cronograma}
-\begin{tabular}{p{5.0cm} p{7.0cm} c}
+\begin{tabular}{p{5.2cm} p{6.6cm} c}
 \toprule
 \textbf{Hito institucional} & \textbf{Entregable / Alcance} & \textbf{Fecha límite} \\
 \midrule
 Entrega de anteproyecto & Presentación formal del documento anteproyecto & 17/11/2026 \\
 Revisión y aprobación & Aprobación oficial del tema de titulación & 18/11/2026 \\
-Hito 1 (25\%) & Estado del arte, requerimientos y catálogos & 21/12/2026 \\
-Hito 2 (50\%) & Diseño arquitectónico y esquema de datos & 25/01/2027 \\
-Hito 3 (75\%) & Prototipo funcional desplegado e inicio operativo & 01/03/2027 \\
-Hito 4 (100\%) & Evaluación experimental ($\ge 1$ mes en producción) e informe final & 05/04/2027 \\
+Culminación de desarrollo y documentación ABET & AgentePower (.NET 8), CRM web (Next.js 16), pruebas y paquete ABET (ERS, DAS, DDS, PP, CP, RE, BUG, MT) & 15/01/2027 \\
+Solicitud de exposición y entrega física & Entrega de documentación con firmas manuscritas en Secretaría de Carrera & 01/02 -- 04/02/2027 \\
+Exposición del trabajo de titulación & Sustentación oral ante tribunal evaluador & 10/02 -- 15/02/2027 \\
+Solicitud de declaratoria de aptitud & Cierre administrativo de titulación P69 & 05/03/2027 \\
 \bottomrule
 \end{tabular}
-\notatabla{Cronograma oficial de hitos académicos y ponderaciones de avance de acuerdo con la planificación de la Universidad Politécnica Salesiana. Se contempla un periodo de al menos cinco semanas de operación continua del agente en Power Electrimk entre el Hito 3 y el Hito 4 para recabar la telemetría y validación experimental.}
+\notatabla{Cronograma oficial de titulación del período académico 69 dispuesto por Coordinación Académica de la Carrera de Computación (UPS Sede Guayaquil). El desarrollo integral del software y su documentación técnica obligatoria ABET concluyen el viernes 15 de enero de 2027.}
 \end{table}
 
-Para garantizar la culminación exitosa de los objetivos planteados y en estricto cumplimiento de la normativa académica institucional de la Universidad Politécnica Salesiana para trabajos de titulación desarrollados en pareja, cada estudiante debe cumplir una carga de dedicación individual de 400 horas académicas. En consecuencia, el proyecto contempla un esfuerzo global de ingeniería de \textbf{800 horas hombre conjuntas} (400 horas individuales para Victor Jesús Totoy Iza y 400 horas individuales para Rodolfo Damián Seminario Murillo), distribuidas a lo largo de 18 semanas de ejecución entre el 1 de diciembre de 2026 y el 5 de abril de 2027 ($\approx 22$~horas semanales por estudiante). En la Tabla \ref{tab:actividades} se expone el desglose pormenorizado de actividades por fases, indicando las horas asignadas a cada tesista, fechas de ejecución y las responsabilidades específicas de ingeniería.
+Para garantizar la culminación exitosa de los objetivos planteados y en estricto cumplimiento de la normativa académica institucional de la Universidad Politécnica Salesiana para trabajos de titulación desarrollados en pareja, cada estudiante cumple una carga de dedicación individual de 400 horas académicas. En consecuencia, el proyecto contempla un esfuerzo global de ingeniería de \textbf{800 horas hombre conjuntas} (400 horas individuales para Victor Jesús Totoy Iza y 400 horas individuales para Rodolfo Damián Seminario Murillo), ejecutadas de manera intensiva y paralela desde noviembre de 2026 hasta la fecha límite de desarrollo y documentación técnica del 15 de enero de 2027, continuando con la preparación de entrega física y sustentación en febrero de 2027. En la Tabla \ref{tab:actividades} se expone el desglose pormenorizado de actividades por fases, horas asignadas, fechas de ejecución y responsabilidades específicas de ingeniería.
 
 \begin{table}[H]
 \centering
 \caption{Plan de actividades y distribución horaria por estudiante (800 horas conjuntas)}
 \label{tab:actividades}
 \scriptsize
-\begin{tabular}{p{5.4cm} c c c c p{2.8cm}}
+\begin{tabular}{p{5.5cm} c c c c p{2.7cm}}
 \toprule
 \textbf{Actividad de ingeniería} & \textbf{H. Tot.} & \textbf{Totoy} & \textbf{Seminario} & \textbf{Inicio - Fin} & \textbf{Responsabilidad} \\
 \midrule
-\multicolumn{6}{l}{\textit{Fase 1: Revisión bibliográfica y análisis de requerimientos}} \\
-Revisión sistemática de literatura científica (RAG, LLM) & 80 & 40 & 40 & 01/12 - 12/12 & Ambos autores \\
-Levantamiento de requerimientos y normalización multimarca & 60 & 30 & 30 & 14/12 - 21/12 & Ambos / Asesores \\
+\multicolumn{6}{l}{\textit{Fase 1: Revisión bibliográfica, requerimientos (ERS) y catálogo}} \\
+Revisión sistemática de literatura y especificación ERS (ABET) & 60 & 30 & 30 & 19/11 - 30/11 & Ambos autores \\
+Levantamiento en Power Electrimk y normalización de catálogo & 60 & 30 & 30 & 23/11 - 05/12 & Ambos / Asesores \\
 \addlinespace
-\multicolumn{6}{l}{\textit{Fase 2: Diseño de la arquitectura propuesta}} \\
-Arquitectura .NET 8, seguridad HMAC y cola de escrituras & 80 & 50 & 30 & 22/12 - 11/01 & Totoy (Líder Arq.) \\
-Modelado relacional SQLite WAL, FTS5 y ciclo de vida & 70 & 30 & 40 & 12/01 - 25/01 & Seminario (Líder Datos) \\
+\multicolumn{6}{l}{\textit{Fase 2: Diseño arquitectónico (DAS), detallado (DDS) y PlantUML}} \\
+Diseño DAS, ADRs, seguridad RBAC/HMAC y diagramas PlantUML & 70 & 45 & 25 & 01/12 - 12/12 & Totoy (Líder Arq.) \\
+Diseño DDS, casos de uso, secuencias y esquema SQLite WAL/FTS5 & 60 & 25 & 35 & 04/12 - 15/12 & Seminario (Líder Datos) \\
 \addlinespace
-\multicolumn{6}{l}{\textit{Fase 3: Desarrollo del prototipo funcional}} \\
-Backend C\# .NET 8, webhooks, idempotencia y memoria sesión & 130 & 80 & 50 & 26/01 - 12/02 & Totoy (Líder Backend) \\
-Integración Gemini, compuerta determinista y WhatsApp API & 90 & 40 & 50 & 15/02 - 01/03 & Seminario (Líder IA) \\
+\multicolumn{6}{l}{\textit{Fase 3: Desarrollo del agente backend y módulo CRM web}} \\
+Backend .NET 8, webhooks HMAC, idempotencia, cola y comandos & 120 & 75 & 45 & 08/12 - 28/12 & Totoy (Líder Backend) \\
+Integración Gemini multimodal, RAG FTS5 y QuestPDF 3 estados & 90 & 35 & 55 & 12/12 - 02/01 & Seminario (Líder IA) \\
+Módulo CRM Next.js 16 (Bandeja, Kanban, Proformas, Cierre, Auth) & 110 & 65 & 45 & 15/12 - 06/01 & Totoy / Seminario \\
 \addlinespace
-\multicolumn{6}{l}{\textit{Fase 4: Despliegue y pruebas experimentales}} \\
-Despliegue AWS EC2, Nginx TLS 1.3 y perfilado Kestrel & 120 & 70 & 50 & 02/03 - 19/03 & Totoy (Líder Cloud) \\
-\addlinespace
-\multicolumn{6}{l}{\textit{Fase 5: Análisis de resultados y documentación}} \\
-Batería $N=120$, validación con asesores (TAM) e informe final & 90 & 40 & 50 & 20/03 - 05/04 & Seminario / Totoy \\
+\multicolumn{6}{l}{\textit{Fase 4: Despliegue, pruebas experimentales y documentación ABET}} \\
+Despliegue AWS EC2, Nginx TLS 1.3, perfilado y pruebas carga & 80 & 35 & 45 & 02/01 - 10/01 & Totoy (Líder Cloud) \\
+PP, CP, batería $N=120$, RE, BUG, MT, validación TAM e informe & 70 & 20 & 50 & 05/01 - 15/01 & Seminario / Totoy \\
 \midrule
 Subtotal de horas planificadas & 720 & 360 & 360 & & \\
 Horas de contingencia y ajustes experimentales (10\%) & 80 & 40 & 40 & & \\
@@ -63,7 +62,7 @@ Horas de contingencia y ajustes experimentales (10\%) & 80 & 40 & 40 & & \\
 \textbf{Total de dedicación académica del proyecto} & \textbf{800} & \textbf{400} & \textbf{400} & & \textbf{Cumplimiento individual} \\
 \bottomrule
 \end{tabular}
-\notatabla{Distribución horaria reglamentaria que certifica 400 horas individuales de trabajo académico para Victor Jesús Totoy Iza y 400 horas individuales para Rodolfo Damián Seminario Murillo, totalizando 800 horas hombre conjuntas.}
+\notatabla{Distribución horaria reglamentaria que certifica 400 horas individuales de trabajo académico para Victor Jesús Totoy Iza y 400 horas individuales para Rodolfo Damián Seminario Murillo (800 horas hombre conjuntas), culminando el desarrollo y la documentación técnica ABET el 15/01/2027 según el cronograma P69.}
 \end{table}
 
 La articulación entre el plan de actividades (Tabla \ref{tab:actividades}) y los hitos institucionales (Tabla \ref{tab:cronograma}) asegura un avance disciplinado y continuo, permitiendo la verificación temprana de los componentes de software antes de la fase de evaluación experimental definitiva.

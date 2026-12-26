@@ -1,0 +1,45 @@
+@startuml
+title CU-004-EE-1: Aprobación y Envío de Proforma Oficial desde CRM
+
+skinparam dpi 150
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "DejaVu Sans"
+skinparam defaultFontSize 11
+skinparam roundcorner 6
+skinparam arrowColor #2C3E50
+skinparam arrowThickness 1.3
+skinparam noteBackgroundColor #FFF9E6
+skinparam noteBorderColor #D4AC0D
+
+autonumber
+
+actor "Asesor / Gerente" as adv
+participant "CRM UI\n(ProformaEditorPage)" as ui
+participant "CRM API\n(/api/proforma)" as crm_api
+participant "AgentePower\n(/api/proforma/{no}/aprobar)" as api
+participant "QuotationApprovalService" as qas
+participant "ProformaPdfService" as pdf
+participant "DatabaseService\n(SQLite WAL)" as db
+participant "WhatsAppCloudClient" as wa
+actor "Cliente Técnico" as cli
+
+adv -> ui : Revisa ítems, define IVA 15% y desc. 10%\nClic en "Aprobar y Enviar"
+ui -> crm_api : POST /api/proforma/{no}/aprobar\n(Cookie pmk_session)
+crm_api -> crm_api : resolveCommercialActor()\n(verifica RBAC y tope 20%/50%)
+crm_api -> api : POST /api/proforma/{no}/aprobar\n(Header: X-Api-Key)
+api -> qas : ApproveAndSendAsync(no, 10%, advisor, 15%)
+qas -> db : GetQuotationByNumberAsync(no)
+db --> qas : Quotation (status="pendiente", Price>0)
+qas -> pdf : CalculateTotals(items, 10%, IVA 15%)
+pdf --> qas : ProformaTotals (determinista)
+qas -> pdf : GeneratePdf(req, no, totals)
+pdf --> qas : PdfBytes actualizados
+qas -> db : TryTransitionQuotationStatusAsync("pendiente" -> "aprobado")\n+ INSERT QuotationStatusHistory
+qas -> wa : SendDocumentAsync(customerNum, PdfBytes, caption)
+wa --> cli : Entrega PDF oficial Cotizacion_{no}.pdf
+qas -> db : SetConversationStateAsync(BotActive=false, stage="negotiation")
+qas --> api : QuotationActionResult(success=true)
+api --> crm_api : 200 OK (dispatchStatus="sent_to_whatsapp")
+crm_api --> ui : Toast confirmación + actualización de tabla
+@enduml
