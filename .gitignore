@@ -533,3 +533,9 @@ Word/
 Productos.xls
 *.xls
 *.xlsx
+
+# Legacy Word documents (case-sensitive on Linux) and local ABET evidence/build artifacts with host paths
+*.doc
+*.DOC
+GuiaAnteproyecto/DocumentosWords/
+Docs/ABET/
