@@ -2218,8 +2218,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
-                INSERT OR IGNORE INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, DealValue, UnreadCount, LastMessageAt)
-                VALUES (@Num, @DefaultName, '', 'whatsapp', 'lead', 'Kely Pacalla', 0.0, 0, CURRENT_TIMESTAMP);
+                INSERT OR IGNORE INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, AssignedAdvisorId, DealValue, UnreadCount, LastMessageAt)
+                VALUES (@Num, @DefaultName, '', 'whatsapp', 'lead', '', NULL, 0.0, 0, CURRENT_TIMESTAMP);
 
                 INSERT OR IGNORE INTO ConversationSettings (CustomerNumber, BotActive, Priority, InactivityNudgeSent, ActiveSessionId, ContextResetAt, ContextResetAfterMessageId)
                 VALUES (@Num, 1, 'normal', 0, @SessionId, CURRENT_TIMESTAMP, @MaxId);

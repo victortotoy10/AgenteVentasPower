@@ -254,4 +254,28 @@ public class DatabaseServiceTests : IDisposable
         Assert.Equal("Asesor Demo", updatedState.AssignedAdvisor);
         Assert.Equal(42, updatedState.AssignedAdvisorId);
     }
+
+    [Fact(DisplayName = "CU-006-EE-1-PP-4: StartNewSessionAsync crea contacto nuevo sin asignar y preserva asignacion existente")]
+    public async Task StartNewSessionAsync_CreatesNewContactUnassigned_AndPreservesExistingAssignment()
+    {
+        const string newPhone = "593999000600";
+        var initialState = await _db.StartNewSessionAsync(newPhone, "test-new");
+        Assert.Equal(string.Empty, initialState.AssignedAdvisor);
+        Assert.Null(initialState.AssignedAdvisorId);
+
+        // Asignar contacto a un asesor
+        await using var conn = new Microsoft.Data.Sqlite.SqliteConnection(_db.ConnectionString);
+        await conn.OpenAsync();
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "UPDATE Contacts SET AssignedAdvisor = 'Asesor Uno', AssignedAdvisorId = 7 WHERE CustomerNumber = @Num;";
+            cmd.Parameters.AddWithValue("@Num", newPhone);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        // Reiniciar sesión no debe sobrescribir la asignación existente
+        var afterResetState = await _db.StartNewSessionAsync(newPhone, "test-existing");
+        Assert.Equal("Asesor Uno", afterResetState.AssignedAdvisor);
+        Assert.Equal(7, afterResetState.AssignedAdvisorId);
+    }
 }
