@@ -30,7 +30,7 @@ public sealed class WebhookProcessingQueue
 public sealed class WebhookQueueWorker(
     WebhookProcessingQueue queue,
     WebhookMessageProcessor processor,
-    AgentOptions options,
+    IAdvisorStore advisorStore,
     ILogger<WebhookQueueWorker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -41,10 +41,10 @@ public sealed class WebhookQueueWorker(
             await foreach (var item in queue.ReadAllAsync(stoppingToken))
             {
                 var rawFrom = item.Message.From ?? "";
-                var isAdvisorCmd = !string.IsNullOrWhiteSpace(options.AdvisorWhatsAppNumber) &&
-                                   AgentOptions.NormalizeEcuadorPhone(rawFrom) == options.AdvisorWhatsAppNumber &&
-                                   item.Message.Type == "text" &&
+                var looksLikeCmd = item.Message.Type == "text" &&
                                    (item.Message.Text?.Body ?? "").TrimStart().StartsWith('/');
+                var isAdvisorCmd = looksLikeCmd &&
+                                   (await advisorStore.GetAuthorizedAdvisorAsync(rawFrom)) != null;
                 var lockKey = isAdvisorCmd ? "__ADVISOR_CMD__" : (string.IsNullOrWhiteSpace(rawFrom) ? "__ANON__" : rawFrom);
                 var sem = queue.CustomerLocks.GetOrAdd(lockKey, _ => new SemaphoreSlim(1, 1));
 

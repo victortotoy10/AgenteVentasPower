@@ -181,4 +181,44 @@ public class DatabaseServiceTests : IDisposable
         Assert.False(string.IsNullOrWhiteSpace(uuid));
         Assert.DoesNotContain("593999000100", uuid!);
     }
+
+    [Fact(DisplayName = "CU-006-EE-1-PP-2: ResolveAlertRecipientsAsync resuelve multiples asesores activos desde BD e ignora inactivos")]
+    public async Task ResolveAlertRecipientsAsync_ResolvesActiveMultiAdvisorsAndIgnoresInactive()
+    {
+        await using var conn = new Microsoft.Data.Sqlite.SqliteConnection(_db.ConnectionString);
+        await conn.OpenAsync();
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                DELETE FROM Advisors;
+                INSERT INTO Advisors (PhoneNumber, Name, Role, MaxDiscountPercent, IsActive) VALUES
+                    ('593999000200', 'Supervisora Demo', 'supervisor', 50.0, 1),
+                    ('593999000300', 'Asesor Demo', 'advisor', 20.0, 1),
+                    ('593999000400', 'Asesor Inactivo', 'advisor', 20.0, 0);
+            """;
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        // Asignado a advisor activo -> notifica al asignado + supervisores activos (sin inactivos ni duplicados)
+        var assignedAdvisor = await _db.ResolveAlertRecipientsAsync("Asesor Demo");
+        Assert.Equal(new[] { "593999000300", "593999000200" }, assignedAdvisor);
+
+        // Asignado a nombre sin teléfono en BD (o vacío) -> notifica a todos los activos
+        var unassigned = await _db.ResolveAlertRecipientsAsync("Asesor Sin Telefono");
+        Assert.Equal(new[] { "593999000200", "593999000300" }, unassigned);
+
+        // Asignado a supervisora -> no duplica número
+        var assignedSupervisor = await _db.ResolveAlertRecipientsAsync("Supervisora Demo");
+        Assert.Equal(new[] { "593999000200" }, assignedSupervisor);
+
+        // Todos inactivos -> fallback a variable de entorno ADVISOR_WHATSAPP_NUMBER (593999000200 en constructor de prueba)
+        await using (var disableCmd = conn.CreateCommand())
+        {
+            disableCmd.CommandText = "UPDATE Advisors SET IsActive = 0;";
+            await disableCmd.ExecuteNonQueryAsync();
+        }
+
+        var fallbackRecipients = await _db.ResolveAlertRecipientsAsync("Asesor Demo");
+        Assert.Equal(new[] { "593999000200" }, fallbackRecipients);
+    }
 }

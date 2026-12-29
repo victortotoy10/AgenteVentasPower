@@ -48,6 +48,8 @@ public interface IConversationStore
 public interface IAdvisorStore
 {
     Task<AdvisorProfile?> GetAuthorizedAdvisorAsync(string phoneNumber);
+    Task<List<AdvisorProfile>> GetActiveAdvisorsAsync();
+    Task<List<string>> ResolveAlertRecipientsAsync(string? assignedAdvisorName = null);
     Task RecordCommandAuditAsync(
         string advisorPhone,
         string advisorName,

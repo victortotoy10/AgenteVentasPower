@@ -2028,7 +2028,13 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                   AND ch.Role = 'model'
                   AND ch.CreatedAt <= datetime('now', '-' || CAST(@MinMinutes AS TEXT) || ' minutes')
                   AND ch.CreatedAt >= datetime('now', '-120 minutes')
-                  AND (@Exclude = '' OR ch.CustomerNumber <> @Exclude);
+                  AND (@Exclude = '' OR ch.CustomerNumber <> @Exclude)
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM Advisors a
+                      WHERE a.PhoneNumber = ch.CustomerNumber
+                        AND COALESCE(a.IsActive, 1) = 1
+                  );
             """;
             cmd.Parameters.AddWithValue("@MinMinutes", inactivityMinutes);
             cmd.Parameters.AddWithValue("@Exclude", (excludeNumber ?? string.Empty).Trim());
@@ -3361,6 +3367,86 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             return new AdvisorProfile(norm, norm == primaryAdv ? "Kely Pacalla" : $"Asesor {norm[^4..]}", "advisor", advMax, true);
         }
         return null;
+    }
+
+    /// <summary>
+    /// Lista todos los asesores/supervisores activos en SQLite con número WhatsApp configurado,
+    /// priorizando supervisores y deduplicando por teléfono normalizado.
+    /// </summary>
+    public async Task<List<AdvisorProfile>> GetActiveAdvisorsAsync()
+    {
+        var result = new List<AdvisorProfile>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT PhoneNumber, Name, COALESCE(Role, 'advisor'), COALESCE(MaxDiscountPercent, 20.0), COALESCE(IsActive, 1)
+                FROM Advisors
+                WHERE COALESCE(IsActive, 1) = 1
+                  AND COALESCE(TRIM(PhoneNumber), '') != ''
+                ORDER BY CASE WHEN LOWER(COALESCE(Role, '')) = 'supervisor' THEN 0 ELSE 1 END, CreatedAt ASC;
+            """;
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                var norm = AgentOptions.NormalizeEcuadorPhone(reader.GetString(0));
+                if (string.IsNullOrWhiteSpace(norm) || !seen.Add(norm)) continue;
+
+                result.Add(new AdvisorProfile(
+                    PhoneNumber: norm,
+                    Name: reader.GetString(1),
+                    Role: reader.GetString(2),
+                    MaxDiscountPercent: reader.GetDouble(3),
+                    IsActive: true));
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO GET ACTIVE ADVISORS] {ex.Message}");
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Resuelve dinámicamente los números WhatsApp que deben recibir alertas desde la tabla Advisors.
+    /// Si se indica un asesor asignado activo con teléfono, notifica al asignado + supervisores activos;
+    /// si no, notifica a todos los asesores activos. Solo cae al env ADVISOR_WHATSAPP_NUMBER si no hay activos en BD.
+    /// </summary>
+    public async Task<List<string>> ResolveAlertRecipientsAsync(string? assignedAdvisorName = null)
+    {
+        var activeAdvisors = await GetActiveAdvisorsAsync();
+        if (activeAdvisors.Count > 0)
+        {
+            var targetName = (assignedAdvisorName ?? string.Empty).Trim();
+            if (!string.IsNullOrWhiteSpace(targetName))
+            {
+                var matched = activeAdvisors
+                    .Where(a => string.Equals(a.Name.Trim(), targetName, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
+                if (matched.Count > 0)
+                {
+                    var recipients = new List<string>();
+                    var seen = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var adv in matched)
+                    {
+                        if (seen.Add(adv.PhoneNumber)) recipients.Add(adv.PhoneNumber);
+                    }
+                    foreach (var sup in activeAdvisors.Where(a => string.Equals(a.Role.Trim(), "supervisor", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (seen.Add(sup.PhoneNumber)) recipients.Add(sup.PhoneNumber);
+                    }
+                    return recipients;
+                }
+            }
+
+            return activeAdvisors.Select(a => a.PhoneNumber).ToList();
+        }
+
+        var fallback = AgentOptions.NormalizeEcuadorPhone(Environment.GetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER") ?? "");
+        return string.IsNullOrWhiteSpace(fallback) ? new List<string>() : new List<string> { fallback };
     }
 
     /// <summary>

@@ -9,6 +9,7 @@ namespace AgentePower.Services;
 public sealed class QuotationApprovalService(
     ICatalogStore catalogStore,
     IConversationStore conversationStore,
+    IAdvisorStore advisorStore,
     IQuotationStore quotationStore,
     IProformaPdfService proformaService,
     IWhatsAppClient whatsAppClient,
@@ -265,7 +266,8 @@ public sealed class QuotationApprovalService(
         int unpricedCount,
         bool isUpdate)
     {
-        if (string.IsNullOrWhiteSpace(options.AdvisorWhatsAppNumber)) return;
+        var recipients = await advisorStore.ResolveAlertRecipientsAsync(state.AssignedAdvisor);
+        if (recipients.Count == 0) return;
 
         var headerTag = isUpdate ? "Actualizada" : "Nueva";
         var ivaLabel = totals.IvaRate > 0m
@@ -278,34 +280,15 @@ public sealed class QuotationApprovalService(
             ? $"Subtotal ref. ({ivaLabel}): *${totals.Total:0.00} USD* _({unpricedCount} ítem(s) por cotizar)_"
             : $"Total PVP ref. ({ivaLabel}): *${totals.Total:0.00} USD*";
 
-        if (!isUpdate)
-        {
-            var caption = $"📋 *Proforma Pendiente No. {quoteNumber}* ({clientName})\n{totalLabel}\n⚠️ _NO enviada al cliente todavía._";
-            await whatsAppClient.SendDocumentAsync(options.AdvisorWhatsAppNumber, pdfBytes, fileName, caption);
-        }
-
         var itemsSummary = string.Join("\n", parsedItems.Take(5).Select(i =>
             $"• `{i.Code}` {i.Name} x {i.Quantity:0.##} ({i.Unit}){(i.UnitPrice <= 0 ? " _(precio pendiente)_" : "")}"));
         var proformasLink = $"{options.CrmBaseUrl}/proformas";
         var chatLink = $"{options.CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}";
 
-        if (!string.IsNullOrWhiteSpace(options.AdvisorTemplateName))
-        {
-            var shortItems = string.Join(", ", parsedItems.Take(3).Select(i => $"{i.Name} x {i.Quantity:0.##}"));
-            var tplSummary = hasUnpricedItems
-                ? $"Proforma pendiente {headerTag.ToLowerInvariant()} #{quoteNumber} ({ivaSummaryText}, {unpricedCount} item(s) sin precio): {shortItems}. Completa precios y aprueba en CRM."
-                : $"Proforma pendiente {headerTag.ToLowerInvariant()} #{quoteNumber} (Total ${totals.Total:0.00} USD, {ivaLabel}): {shortItems}. Aprueba en CRM o responde /aprobar {quoteNumber} 15% (o 0%)";
-
-            var okTpl = await whatsAppClient.SendTemplateAsync(
-                options.AdvisorWhatsAppNumber,
-                options.AdvisorTemplateName,
-                options.AdvisorTemplateLang,
-                clientName,
-                state.CustomerNumber,
-                tplSummary,
-                chatLink);
-            if (okTpl) return;
-        }
+        var shortItems = string.Join(", ", parsedItems.Take(3).Select(i => $"{i.Name} x {i.Quantity:0.##}"));
+        var tplSummary = hasUnpricedItems
+            ? $"Proforma pendiente {headerTag.ToLowerInvariant()} #{quoteNumber} ({ivaSummaryText}, {unpricedCount} item(s) sin precio): {shortItems}. Completa precios y aprueba en CRM."
+            : $"Proforma pendiente {headerTag.ToLowerInvariant()} #{quoteNumber} (Total ${totals.Total:0.00} USD, {ivaLabel}): {shortItems}. Aprueba en CRM o responde /aprobar {quoteNumber} 15% (o 0%)";
 
         string advisorPrompt;
         if (hasUnpricedItems)
@@ -339,7 +322,32 @@ public sealed class QuotationApprovalService(
                 """;
         }
 
-        await whatsAppClient.SendTextAsync(options.AdvisorWhatsAppNumber, advisorPrompt);
+        var caption = $"📋 *Proforma Pendiente No. {quoteNumber}* ({clientName})\n{totalLabel}\n⚠️ _NO enviada al cliente todavía._";
+        foreach (var recipient in recipients)
+        {
+            if (!isUpdate)
+            {
+                await whatsAppClient.SendDocumentAsync(recipient, pdfBytes, fileName, caption);
+            }
+
+            var okTpl = false;
+            if (!string.IsNullOrWhiteSpace(options.AdvisorTemplateName))
+            {
+                okTpl = await whatsAppClient.SendTemplateAsync(
+                    recipient,
+                    options.AdvisorTemplateName,
+                    options.AdvisorTemplateLang,
+                    clientName,
+                    state.CustomerNumber,
+                    tplSummary,
+                    chatLink);
+            }
+
+            if (!okTpl)
+            {
+                await whatsAppClient.SendTextAsync(recipient, advisorPrompt);
+            }
+        }
     }
 
     public async Task<QuotationActionResult> ApproveAndSendAsync(
