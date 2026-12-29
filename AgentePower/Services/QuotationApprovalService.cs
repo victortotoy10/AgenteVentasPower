@@ -266,9 +266,7 @@ public sealed class QuotationApprovalService(
         int unpricedCount,
         bool isUpdate)
     {
-        var recipients = await advisorStore.ResolveAlertRecipientsAsync(state.AssignedAdvisor);
-        if (recipients.Count == 0) return;
-
+        var shortItems = string.Join(", ", parsedItems.Take(3).Select(i => $"{i.Name} x {i.Quantity:0.##}"));
         var headerTag = isUpdate ? "Actualizada" : "Nueva";
         var ivaLabel = totals.IvaRate > 0m
             ? $"incl. IVA {ProformaPdfService.FormatIvaRate(totals.IvaRate)}%"
@@ -276,6 +274,21 @@ public sealed class QuotationApprovalService(
         var ivaSummaryText = totals.IvaRate > 0m
             ? $"Con IVA ({ProformaPdfService.FormatIvaRate(totals.IvaRate)}%)"
             : "Sin IVA (0%)";
+        var tplSummary = hasUnpricedItems
+            ? $"Proforma pendiente {headerTag.ToLowerInvariant()} #{quoteNumber} ({ivaSummaryText}, {unpricedCount} item(s) sin precio): {shortItems}. Completa precios y aprueba en CRM."
+            : $"Proforma pendiente {headerTag.ToLowerInvariant()} #{quoteNumber} (Total ${totals.Total:0.00} USD, {ivaLabel}): {shortItems}. Aprueba en CRM o responde /aprobar {quoteNumber} 15% (o 0%)";
+
+        await advisorStore.CreateInAppNotificationAsync(
+            recipientUserId: state.AssignedAdvisorId,
+            recipientRole: state.AssignedAdvisorId.HasValue ? null : "sales_manager",
+            type: "pending_quotation",
+            customerNumber: state.CustomerNumber,
+            title: $"Proforma pendiente #{quoteNumber}",
+            body: $"{clientName} — {tplSummary}");
+
+        var recipients = await advisorStore.ResolveAlertRecipientsAsync(state.AssignedAdvisor);
+        if (recipients.Count == 0) return;
+
         var totalLabel = hasUnpricedItems
             ? $"Subtotal ref. ({ivaLabel}): *${totals.Total:0.00} USD* _({unpricedCount} ítem(s) por cotizar)_"
             : $"Total PVP ref. ({ivaLabel}): *${totals.Total:0.00} USD*";
@@ -284,11 +297,6 @@ public sealed class QuotationApprovalService(
             $"• `{i.Code}` {i.Name} x {i.Quantity:0.##} ({i.Unit}){(i.UnitPrice <= 0 ? " _(precio pendiente)_" : "")}"));
         var proformasLink = $"{options.CrmBaseUrl}/proformas";
         var chatLink = $"{options.CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}";
-
-        var shortItems = string.Join(", ", parsedItems.Take(3).Select(i => $"{i.Name} x {i.Quantity:0.##}"));
-        var tplSummary = hasUnpricedItems
-            ? $"Proforma pendiente {headerTag.ToLowerInvariant()} #{quoteNumber} ({ivaSummaryText}, {unpricedCount} item(s) sin precio): {shortItems}. Completa precios y aprueba en CRM."
-            : $"Proforma pendiente {headerTag.ToLowerInvariant()} #{quoteNumber} (Total ${totals.Total:0.00} USD, {ivaLabel}): {shortItems}. Aprueba en CRM o responde /aprobar {quoteNumber} 15% (o 0%)";
 
         string advisorPrompt;
         if (hasUnpricedItems)

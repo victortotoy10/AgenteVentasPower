@@ -74,7 +74,8 @@ public record ConversationState(
     string ClientCity = "",
     string ActiveSessionId = "",
     DateTime? ContextResetAt = null,
-    long ContextResetAfterMessageId = 0
+    long ContextResetAfterMessageId = 0,
+    int? AssignedAdvisorId = null
 );
 
 public record PendingLeadInfo(
@@ -278,7 +279,10 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 Company TEXT,
                 Channel TEXT DEFAULT 'whatsapp',
                 Stage TEXT DEFAULT 'lead',
-                AssignedAdvisor TEXT DEFAULT 'Kely Pacalla',
+                AssignedAdvisor TEXT DEFAULT '',
+                AssignedAdvisorId INTEGER,
+                AssignedAt DATETIME,
+                AssignedByUserId INTEGER,
                 DealValue REAL DEFAULT 0.0,
                 UnreadCount INTEGER DEFAULT 0,
                 LastMessage TEXT,
@@ -321,6 +325,9 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             "ALTER TABLE ProductSearchAnalytics ADD COLUMN CustomerUuid TEXT;",
             "ALTER TABLE Contacts ADD COLUMN LostReason TEXT;",
             "ALTER TABLE Contacts ADD COLUMN ClosedAt DATETIME;",
+            "ALTER TABLE Contacts ADD COLUMN AssignedAdvisorId INTEGER;",
+            "ALTER TABLE Contacts ADD COLUMN AssignedAt DATETIME;",
+            "ALTER TABLE Contacts ADD COLUMN AssignedByUserId INTEGER;",
             "ALTER TABLE ConversationSettings ADD COLUMN ActiveSessionId TEXT DEFAULT '';",
             "ALTER TABLE ConversationSettings ADD COLUMN ContextResetAt DATETIME;",
             "ALTER TABLE ConversationSettings ADD COLUMN ContextResetAfterMessageId INTEGER DEFAULT 0;"
@@ -334,6 +341,60 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             }
             catch { }
         }
+
+        // Tablas de historial de asignación y notificaciones in-app CRM (RBAC Gerente / Asesor)
+        try
+        {
+            using var rbacSchemaCmd = connection.CreateCommand();
+            rbacSchemaCmd.CommandText = """
+                CREATE INDEX IF NOT EXISTS idx_contacts_assigned_advisor_id ON Contacts (AssignedAdvisorId);
+
+                CREATE TABLE IF NOT EXISTS ContactAssignmentHistory (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ContactId INTEGER,
+                    CustomerNumber TEXT NOT NULL,
+                    FromAdvisorId INTEGER,
+                    FromAdvisorName TEXT DEFAULT '',
+                    ToAdvisorId INTEGER,
+                    ToAdvisorName TEXT DEFAULT '',
+                    ChangedByUserId INTEGER,
+                    ChangedByName TEXT DEFAULT '',
+                    Reason TEXT DEFAULT '',
+                    CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS idx_contact_assignment_history_num ON ContactAssignmentHistory (CustomerNumber, CreatedAt DESC);
+
+                CREATE TABLE IF NOT EXISTS CrmNotifications (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    RecipientUserId INTEGER NOT NULL,
+                    Type TEXT NOT NULL,
+                    CustomerNumber TEXT DEFAULT '',
+                    Title TEXT NOT NULL,
+                    Body TEXT NOT NULL,
+                    PayloadJson TEXT DEFAULT '{}',
+                    IsRead INTEGER NOT NULL DEFAULT 0,
+                    CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    ReadAt DATETIME
+                );
+                CREATE INDEX IF NOT EXISTS idx_crm_notifications_recipient ON CrmNotifications (RecipientUserId, IsRead, CreatedAt DESC);
+            """;
+            rbacSchemaCmd.ExecuteNonQuery();
+
+            // Backfill idempotente desde AssignedAdvisor (texto) hacia CrmUsers.Id
+            using var backfillCmd = connection.CreateCommand();
+            backfillCmd.CommandText = """
+                UPDATE Contacts
+                SET AssignedAdvisorId = (
+                    SELECT u.Id FROM CrmUsers u
+                    WHERE LOWER(TRIM(u.FullName)) = LOWER(TRIM(Contacts.AssignedAdvisor))
+                    LIMIT 1
+                )
+                WHERE AssignedAdvisorId IS NULL
+                  AND TRIM(COALESCE(AssignedAdvisor, '')) != '';
+            """;
+            backfillCmd.ExecuteNonQuery();
+        }
+        catch { }
 
         // Migración idempotente de datos fiscales en Contacts verificando PRAGMA table_info
         using (var contactsColCmd = connection.CreateCommand())
@@ -1466,10 +1527,20 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             var fallbackName = string.IsNullOrWhiteSpace(profileName) ? $"Cliente {customerNumber}" : profileName.Trim();
 
             await using var connection = await OpenConnectionAsync();
+
+            var isNewLead = false;
+            await using (var existsCmd = connection.CreateCommand())
+            {
+                existsCmd.CommandText = "SELECT 1 FROM Contacts WHERE CustomerNumber = @CustomerNumber LIMIT 1;";
+                existsCmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
+                var existsObj = await existsCmd.ExecuteScalarAsync();
+                isNewLead = existsObj == null || existsObj == DBNull.Value;
+            }
+
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, DealValue, UnreadCount, LastMessage, LastMessageAt)
-                VALUES (@CustomerNumber, @Name, '', 'whatsapp', 'lead', 'Kely Pacalla', 0.0, @InitialUnread, @LastMessage, CURRENT_TIMESTAMP)
+                INSERT INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, AssignedAdvisorId, DealValue, UnreadCount, LastMessage, LastMessageAt)
+                VALUES (@CustomerNumber, @Name, '', 'whatsapp', 'lead', '', NULL, 0.0, @InitialUnread, @LastMessage, CURRENT_TIMESTAMP)
                 ON CONFLICT(CustomerNumber) DO UPDATE SET
                     Name = CASE
                         WHEN @HasProfileName = 1 AND (Contacts.Name LIKE 'Cliente %' OR Contacts.Name = '' OR Contacts.Name IS NULL)
@@ -1495,6 +1566,21 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             cmd.Parameters.AddWithValue("@IncrementUnread", incrementUnread ? 1 : 0);
             cmd.Parameters.AddWithValue("@LastMessage", cleanPreview);
             await cmd.ExecuteNonQueryAsync();
+
+            if (isNewLead)
+            {
+                var isAdvisorPhone = await GetAuthorizedAdvisorAsync(customerNumber) != null;
+                if (!isAdvisorPhone)
+                {
+                    await CreateInAppNotificationAsync(
+                        recipientUserId: null,
+                        recipientRole: "sales_manager",
+                        type: "new_lead_unassigned",
+                        customerNumber: customerNumber,
+                        title: "Nuevo cliente sin asignar",
+                        body: $"{fallbackName} ({customerNumber}): {cleanPreview}");
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -1557,7 +1643,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     COALESCE(c.ClientCity, ''),
                     COALESCE(s.ActiveSessionId, ''),
                     s.ContextResetAt,
-                    COALESCE(s.ContextResetAfterMessageId, 0)
+                    COALESCE(s.ContextResetAfterMessageId, 0),
+                    c.AssignedAdvisorId
                 FROM (SELECT @CustomerNumber AS Num) base
                 LEFT JOIN Contacts c ON c.CustomerNumber = base.Num
                 LEFT JOIN ConversationSettings s ON s.CustomerNumber = base.Num
@@ -1600,7 +1687,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     ClientCity: reader.IsDBNull(13) ? "" : reader.GetString(13),
                     ActiveSessionId: reader.IsDBNull(14) ? "" : reader.GetString(14),
                     ContextResetAt: contextResetAt,
-                    ContextResetAfterMessageId: reader.IsDBNull(16) ? 0 : reader.GetInt64(16)
+                    ContextResetAfterMessageId: reader.IsDBNull(16) ? 0 : reader.GetInt64(16),
+                    AssignedAdvisorId: reader.IsDBNull(17) ? null : reader.GetInt32(17)
                 );
             }
         }
@@ -1629,8 +1717,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             await using var connection = await OpenConnectionAsync();
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
-                INSERT OR IGNORE INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, DealValue, UnreadCount, LastMessageAt)
-                VALUES (@CustomerNumber, @DefaultName, '', 'whatsapp', COALESCE(@Stage, 'lead'), 'Kely Pacalla', 0.0, 0, CURRENT_TIMESTAMP);
+                INSERT OR IGNORE INTO Contacts (CustomerNumber, Name, Company, Channel, Stage, AssignedAdvisor, AssignedAdvisorId, DealValue, UnreadCount, LastMessageAt)
+                VALUES (@CustomerNumber, @DefaultName, '', 'whatsapp', COALESCE(@Stage, 'lead'), '', NULL, 0.0, 0, CURRENT_TIMESTAMP);
 
                 INSERT OR IGNORE INTO ConversationSettings (CustomerNumber, BotActive, Priority, InactivityNudgeSent)
                 VALUES (@CustomerNumber, 1, 'normal', 0);
@@ -1649,8 +1737,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 WHERE CustomerNumber = @CustomerNumber;
 
                 UPDATE Contacts
-                SET Stage = COALESCE(@Stage, Stage),
-                    AssignedAdvisor = COALESCE(NULLIF(TRIM(AssignedAdvisor), ''), 'Kely Pacalla')
+                SET Stage = COALESCE(@Stage, Stage)
                 WHERE CustomerNumber = @CustomerNumber AND @Stage IS NOT NULL;
             """;
             cmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
@@ -3410,43 +3497,103 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     }
 
     /// <summary>
-    /// Resuelve dinámicamente los números WhatsApp que deben recibir alertas desde la tabla Advisors.
-    /// Si se indica un asesor asignado activo con teléfono, notifica al asignado + supervisores activos;
-    /// si no, notifica a todos los asesores activos. Solo cae al env ADVISOR_WHATSAPP_NUMBER si no hay activos en BD.
+    /// Resuelve dinámicamente los números WhatsApp que deben recibir alertas según jerarquía RBAC:
+    /// - Si el cliente tiene un asesor asignado activo con teléfono: notifica SOLO al asesor asignado (la gerente conserva visibilidad en CRM).
+    /// - Si el cliente está sin asignar (o el asignado no tiene teléfono activo): notifica SOLO a supervisores activos (gerente), nunca a asesores.
+    /// - Solo cae al env ADVISOR_WHATSAPP_NUMBER si no hay destinatarios activos en BD.
     /// </summary>
     public async Task<List<string>> ResolveAlertRecipientsAsync(string? assignedAdvisorName = null)
     {
         var activeAdvisors = await GetActiveAdvisorsAsync();
-        if (activeAdvisors.Count > 0)
+        var supervisors = activeAdvisors
+            .Where(a => string.Equals(a.Role.Trim(), "supervisor", StringComparison.OrdinalIgnoreCase))
+            .Select(a => a.PhoneNumber)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        var targetName = (assignedAdvisorName ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace(targetName) && activeAdvisors.Count > 0)
         {
-            var targetName = (assignedAdvisorName ?? string.Empty).Trim();
-            if (!string.IsNullOrWhiteSpace(targetName))
+            var matched = activeAdvisors
+                .Where(a => string.Equals(a.Name.Trim(), targetName, StringComparison.OrdinalIgnoreCase))
+                .Select(a => a.PhoneNumber)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            if (matched.Count > 0)
             {
-                var matched = activeAdvisors
-                    .Where(a => string.Equals(a.Name.Trim(), targetName, StringComparison.OrdinalIgnoreCase))
-                    .ToList();
-
-                if (matched.Count > 0)
-                {
-                    var recipients = new List<string>();
-                    var seen = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (var adv in matched)
-                    {
-                        if (seen.Add(adv.PhoneNumber)) recipients.Add(adv.PhoneNumber);
-                    }
-                    foreach (var sup in activeAdvisors.Where(a => string.Equals(a.Role.Trim(), "supervisor", StringComparison.OrdinalIgnoreCase)))
-                    {
-                        if (seen.Add(sup.PhoneNumber)) recipients.Add(sup.PhoneNumber);
-                    }
-                    return recipients;
-                }
+                return matched;
             }
+        }
 
-            return activeAdvisors.Select(a => a.PhoneNumber).ToList();
+        if (supervisors.Count > 0)
+        {
+            return supervisors;
         }
 
         var fallback = AgentOptions.NormalizeEcuadorPhone(Environment.GetEnvironmentVariable("ADVISOR_WHATSAPP_NUMBER") ?? "");
         return string.IsNullOrWhiteSpace(fallback) ? new List<string>() : new List<string> { fallback };
+    }
+
+    /// <summary>
+    /// Inserta una notificación in-app en CrmNotifications para un usuario específico o todos los usuarios activos de un rol.
+    /// </summary>
+    public async Task CreateInAppNotificationAsync(
+        int? recipientUserId,
+        string? recipientRole,
+        string type,
+        string customerNumber,
+        string title,
+        string body,
+        string? payloadJson = null)
+    {
+        try
+        {
+            var recipients = new List<int>();
+            await using var connection = await OpenConnectionAsync();
+
+            if (recipientUserId.HasValue && recipientUserId.Value > 0)
+            {
+                recipients.Add(recipientUserId.Value);
+            }
+            else if (!string.IsNullOrWhiteSpace(recipientRole))
+            {
+                await using var roleCmd = connection.CreateCommand();
+                roleCmd.CommandText = "SELECT Id FROM CrmUsers WHERE IsActive = 1 AND LOWER(Role) = LOWER(@Role);";
+                roleCmd.Parameters.AddWithValue("@Role", recipientRole.Trim());
+                await using var reader = await roleCmd.ExecuteReaderAsync();
+                while (await reader.ReadAsync())
+                {
+                    recipients.Add(reader.GetInt32(0));
+                }
+            }
+
+            if (recipients.Count == 0) return;
+
+            var safeTitle = title.Length > 140 ? title[..137] + "..." : title;
+            var safeBody = body.Length > 400 ? body[..397] + "..." : body;
+            var safePayload = string.IsNullOrWhiteSpace(payloadJson) ? "{}" : payloadJson;
+
+            foreach (var uid in recipients.Distinct())
+            {
+                await using var insCmd = connection.CreateCommand();
+                insCmd.CommandText = """
+                    INSERT INTO CrmNotifications (RecipientUserId, Type, CustomerNumber, Title, Body, PayloadJson)
+                    VALUES (@RecipientUserId, @Type, @CustomerNumber, @Title, @Body, @PayloadJson);
+                """;
+                insCmd.Parameters.AddWithValue("@RecipientUserId", uid);
+                insCmd.Parameters.AddWithValue("@Type", type);
+                insCmd.Parameters.AddWithValue("@CustomerNumber", customerNumber ?? string.Empty);
+                insCmd.Parameters.AddWithValue("@Title", safeTitle);
+                insCmd.Parameters.AddWithValue("@Body", safeBody);
+                insCmd.Parameters.AddWithValue("@PayloadJson", safePayload);
+                await insCmd.ExecuteNonQueryAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO NOTIFICACION IN-APP] {ex.Message}");
+        }
     }
 
     /// <summary>

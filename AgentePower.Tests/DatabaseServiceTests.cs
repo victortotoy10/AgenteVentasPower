@@ -199,13 +199,19 @@ public class DatabaseServiceTests : IDisposable
             await cmd.ExecuteNonQueryAsync();
         }
 
-        // Asignado a advisor activo -> notifica al asignado + supervisores activos (sin inactivos ni duplicados)
+        // Asignado a advisor activo -> notifica SOLO al asignado (gerente conserva visibilidad en CRM)
         var assignedAdvisor = await _db.ResolveAlertRecipientsAsync("Asesor Demo");
-        Assert.Equal(new[] { "593999000300", "593999000200" }, assignedAdvisor);
+        Assert.Equal(new[] { "593999000300" }, assignedAdvisor);
 
-        // Asignado a nombre sin teléfono en BD (o vacío) -> notifica a todos los activos
-        var unassigned = await _db.ResolveAlertRecipientsAsync("Asesor Sin Telefono");
-        Assert.Equal(new[] { "593999000200", "593999000300" }, unassigned);
+        // Sin asignar -> notifica SOLO a supervisora (nunca a asesores comerciales)
+        var unassigned = await _db.ResolveAlertRecipientsAsync("");
+        Assert.Equal(new[] { "593999000200" }, unassigned);
+        var unassignedNull = await _db.ResolveAlertRecipientsAsync(null);
+        Assert.Equal(new[] { "593999000200" }, unassignedNull);
+
+        // Asignado a nombre sin teléfono en BD -> escala a supervisora
+        var noPhoneAdvisor = await _db.ResolveAlertRecipientsAsync("Asesor Sin Telefono");
+        Assert.Equal(new[] { "593999000200" }, noPhoneAdvisor);
 
         // Asignado a supervisora -> no duplica número
         var assignedSupervisor = await _db.ResolveAlertRecipientsAsync("Supervisora Demo");
@@ -220,5 +226,32 @@ public class DatabaseServiceTests : IDisposable
 
         var fallbackRecipients = await _db.ResolveAlertRecipientsAsync("Asesor Demo");
         Assert.Equal(new[] { "593999000200" }, fallbackRecipients);
+    }
+
+    [Fact(DisplayName = "CU-006-EE-1-PP-3: Cliente nuevo inicia sin asignar y mensajes posteriores preservan asignacion")]
+    public async Task UpsertContactOnIncomingMessageAsync_StartsUnassignedAndPreservesAssignedAdvisor()
+    {
+        const string newPhone = "593999000500";
+        await _db.UpsertContactOnIncomingMessageAsync(newPhone, "Cliente Nuevo", "Hola quiero cotizar", true);
+
+        var initialState = await _db.GetConversationStateAsync(newPhone);
+        Assert.Equal(string.Empty, initialState.AssignedAdvisor);
+        Assert.Null(initialState.AssignedAdvisorId);
+
+        // Simular asignación por Gerencia
+        await using var conn = new Microsoft.Data.Sqlite.SqliteConnection(_db.ConnectionString);
+        await conn.OpenAsync();
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "UPDATE Contacts SET AssignedAdvisor = 'Asesor Demo', AssignedAdvisorId = 42 WHERE CustomerNumber = @Num;";
+            cmd.Parameters.AddWithValue("@Num", newPhone);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        // El cliente vuelve a escribir -> no debe borrar ni alterar la asignación
+        await _db.UpsertContactOnIncomingMessageAsync(newPhone, "Otro Nombre", "Sigo interesado", true);
+        var updatedState = await _db.GetConversationStateAsync(newPhone);
+        Assert.Equal("Asesor Demo", updatedState.AssignedAdvisor);
+        Assert.Equal(42, updatedState.AssignedAdvisorId);
     }
 }

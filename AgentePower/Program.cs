@@ -756,6 +756,74 @@ app.MapPost("/api/conversations/{customerNumber}/resume-bot", async (
 .ProducesProblem(StatusCodes.Status400BadRequest)
 .ProducesProblem(StatusCodes.Status401Unauthorized);
 
+app.MapPost("/api/notifications/assignment", async (
+    HttpRequest req,
+    [FromBody] AssignmentNotificationApiPayload body,
+    IWhatsAppClient whatsAppClient,
+    AgentOptions opts) =>
+{
+    if (!opts.IsAuthorizedInternalRequest(req))
+        return ApiResponses.Problem(req, StatusCodes.Status401Unauthorized, "No autorizado. Se requiere cabecera X-Api-Key válida.");
+
+    var normPhone = AgentOptions.NormalizeEcuadorPhone(body.AdvisorPhone ?? string.Empty);
+    var clientName = (body.ClientName ?? string.Empty).Trim();
+    var customerNumber = (body.CustomerNumber ?? string.Empty).Trim();
+    if (string.IsNullOrWhiteSpace(normPhone))
+        return ApiResponses.Problem(req, StatusCodes.Status400BadRequest, "advisorPhone válido es obligatorio.");
+    if (string.IsNullOrWhiteSpace(clientName) || string.IsNullOrWhiteSpace(customerNumber))
+        return ApiResponses.Problem(req, StatusCodes.Status400BadRequest, "clientName y customerNumber son obligatorios.");
+
+    var summary = string.IsNullOrWhiteSpace(body.Summary)
+        ? "Nuevo cliente asignado bajo tu responsabilidad. Revisa el historial completo en el CRM."
+        : body.Summary.Trim();
+    var crmLink = string.IsNullOrWhiteSpace(body.CrmLink)
+        ? $"{opts.CrmBaseUrl}/?chat={Uri.EscapeDataString(customerNumber)}"
+        : body.CrmLink.Trim();
+
+    var sent = false;
+    var method = "none";
+    if (!string.IsNullOrWhiteSpace(opts.AdvisorTemplateName))
+    {
+        sent = await whatsAppClient.SendTemplateAsync(
+            normPhone,
+            opts.AdvisorTemplateName,
+            opts.AdvisorTemplateLang,
+            clientName,
+            customerNumber,
+            summary,
+            crmLink);
+        if (sent) method = "template";
+    }
+
+    if (!sent)
+    {
+        var advisorGreeting = string.IsNullOrWhiteSpace(body.AdvisorName)
+            ? ""
+            : $"Hola {body.AdvisorName.Trim()}, ";
+        var fallbackText =
+            $"👤 *Nuevo cliente asignado — Power ElectriMK*\n" +
+            $"{advisorGreeting}tienes un nuevo cliente bajo tu responsabilidad:\n" +
+            $"• *Cliente:* {clientName} (`{customerNumber}`)\n" +
+            $"• *Detalle:* {summary}\n" +
+            $"• *Abrir en CRM:* {crmLink}";
+        sent = await whatsAppClient.SendTextAsync(normPhone, fallbackText);
+        if (sent) method = "text_fallback";
+    }
+
+    return Results.Ok(new
+    {
+        success = true,
+        recipient = normPhone,
+        dispatchStatus = sent ? $"sent_via_{method}" : "failed"
+    });
+})
+.WithTags("Notifications")
+.WithName("SendAssignmentNotification")
+.WithSummary("Envía notificación WhatsApp (reutilizando plantilla aprobada) al asesor cuando la gerente le asigna un cliente")
+.Produces(StatusCodes.Status200OK)
+.ProducesProblem(StatusCodes.Status400BadRequest)
+.ProducesProblem(StatusCodes.Status401Unauthorized);
+
 if (!app.Environment.IsDevelopment())
 {
     var startupOpts = app.Services.GetRequiredService<AgentOptions>();

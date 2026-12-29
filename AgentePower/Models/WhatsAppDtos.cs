@@ -118,6 +118,15 @@ public record ResumeBotApiPayload(
     [property: JsonPropertyName("forceFollowup")] bool ForceFollowup = false
 );
 
+public record AssignmentNotificationApiPayload(
+    [property: JsonPropertyName("advisorPhone")] string? AdvisorPhone,
+    [property: JsonPropertyName("advisorName")] string? AdvisorName,
+    [property: JsonPropertyName("clientName")] string? ClientName,
+    [property: JsonPropertyName("customerNumber")] string? CustomerNumber,
+    [property: JsonPropertyName("summary")] string? Summary,
+    [property: JsonPropertyName("crmLink")] string? CrmLink
+);
+
 public record ProformaApiItem(
     [property: JsonPropertyName("code")] string? Code,
     [property: JsonPropertyName("name")] string? Name,

@@ -144,11 +144,26 @@ public sealed class HandoffService(
 
     public async Task NotifyHumanModeMessageAsync(ConversationState state, string customerMessage)
     {
-        var recipients = await advisorStore.ResolveAlertRecipientsAsync(state.AssignedAdvisor);
-        if (recipients.Count == 0) return;
-
         var cooledDown = !state.LastNotifiedAt.HasValue ||
                          (DateTime.UtcNow - state.LastNotifiedAt.Value).TotalMinutes >= 30;
+        var preview = customerMessage.Length > 200 ? customerMessage[..197] + "..." : customerMessage;
+        await advisorStore.CreateInAppNotificationAsync(
+            recipientUserId: state.AssignedAdvisorId,
+            recipientRole: state.AssignedAdvisorId.HasValue ? null : "sales_manager",
+            type: "human_mode_message",
+            customerNumber: state.CustomerNumber,
+            title: "Mensaje de cliente (IA pausada)",
+            body: $"{state.Name}: {preview}");
+
+        var recipients = await advisorStore.ResolveAlertRecipientsAsync(state.AssignedAdvisor);
+        if (recipients.Count == 0)
+        {
+            if (cooledDown)
+            {
+                await conversationStore.SetConversationStateAsync(state.CustomerNumber, markNotified: true);
+            }
+            return;
+        }
         var link = $"{options.CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}";
         var texto = $"📩 *Mensaje de cliente (IA pausada)*\n" +
                     $"Cliente: *{state.Name}* (`{state.CustomerNumber}`)\n" +
@@ -185,11 +200,18 @@ public sealed class HandoffService(
 
     private async Task NotifyAdvisorAsync(ConversationState state, string reason, string summary, bool isPaused, bool isClosingSignal = false)
     {
-        var recipients = await advisorStore.ResolveAlertRecipientsAsync(state.AssignedAdvisor);
-        if (recipients.Count == 0) return;
-
         var link = $"{options.CrmBaseUrl}/?chat={Uri.EscapeDataString(state.CustomerNumber)}";
         var resumenTpl = $"{reason}. {summary}";
+        await advisorStore.CreateInAppNotificationAsync(
+            recipientUserId: state.AssignedAdvisorId,
+            recipientRole: state.AssignedAdvisorId.HasValue ? null : "sales_manager",
+            type: isClosingSignal ? "closing_signal" : "handoff_request",
+            customerNumber: state.CustomerNumber,
+            title: isClosingSignal ? "Posible cierre de venta" : "Traspaso a asesoría",
+            body: $"{state.Name}: {resumenTpl}");
+
+        var recipients = await advisorStore.ResolveAlertRecipientsAsync(state.AssignedAdvisor);
+        if (recipients.Count == 0) return;
         var estadoTxt = isPaused ? "IA PAUSADA (esperando asesor)" : "IA recopilando datos finales";
         var headerIcon = isClosingSignal ? "💰 *Posible Cierre de Venta — Power ElectriMK*" : "🔔 *Traspaso a Asesoría — Power ElectriMK*";
         var textoAlerta = $"""

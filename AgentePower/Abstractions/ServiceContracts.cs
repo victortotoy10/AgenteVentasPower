@@ -50,6 +50,14 @@ public interface IAdvisorStore
     Task<AdvisorProfile?> GetAuthorizedAdvisorAsync(string phoneNumber);
     Task<List<AdvisorProfile>> GetActiveAdvisorsAsync();
     Task<List<string>> ResolveAlertRecipientsAsync(string? assignedAdvisorName = null);
+    Task CreateInAppNotificationAsync(
+        int? recipientUserId,
+        string? recipientRole,
+        string type,
+        string customerNumber,
+        string title,
+        string body,
+        string? payloadJson = null);
     Task RecordCommandAuditAsync(
         string advisorPhone,
         string advisorName,
