@@ -188,7 +188,7 @@ public sealed class WebhookMessageProcessor(
                         mediaBytes = fileBytes;
                         mediaMimeType = "application/pdf";
                         textoConsulta = string.IsNullOrWhiteSpace(caption)
-                            ? "Por favor revisa el documento PDF adjunto con los requerimientos técnicos del proyecto. Identifica las referencias, equipos o materiales eléctricos, su compatibilidad con nuestro catálogo y deriva el requerimiento a cotización formal."
+                            ? "Por favor revisa el documento PDF adjunto con los requerimientos técnicos. Identifica las referencias, equipos o materiales eléctricos, su compatibilidad con nuestro catálogo y deriva el requerimiento a cotización formal."
                             : caption;
                     }
                 }
@@ -214,7 +214,7 @@ public sealed class WebhookMessageProcessor(
                     {
                         documentContext = docSecurity.ExtractedTextContent;
                         textoConsulta = string.IsNullOrWhiteSpace(caption)
-                            ? $"Adjunto lista de requerimientos del proyecto en hoja de cálculo ({docSecurity.ExtractedRowCount} ítems leídos). Por favor revisa los materiales, confirma referencias de catálogo y deriva a cotización formal."
+                            ? $"Adjunto lista de requerimientos en hoja de cálculo ({docSecurity.ExtractedRowCount} ítems leídos). Por favor revisa los materiales, confirma referencias de catálogo y deriva a cotización formal."
                             : caption;
                     }
                 }
