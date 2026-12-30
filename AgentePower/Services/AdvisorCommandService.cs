@@ -222,7 +222,10 @@ public sealed class AdvisorCommandService(
             }
             if (!await CanAccessQuotationAsync(advisor, isSupervisor, q))
             {
-                var ownerName = string.IsNullOrWhiteSpace(q.AdvisorName) ? "Gerencia Comercial" : q.AdvisorName;
+                var contactState = await conversationStore.GetConversationStateAsync(q.CustomerNumber);
+                var ownerName = string.IsNullOrWhiteSpace(contactState.AssignedAdvisor)
+                    ? "Sin asignar (Gerencia Comercial)"
+                    : contactState.AssignedAdvisor;
                 await ReplyAndAuditAsync($"🚫 La proforma *#{q.QuoteNumber}* está fuera de tu asignación ({ownerName}). Solicita asignación a Gerencia Comercial.", success: false, target: q.CustomerNumber, quote: q.QuoteNumber);
                 return;
             }
@@ -338,12 +341,10 @@ public sealed class AdvisorCommandService(
             if (existingQuote != null)
             {
                 var contactState = await conversationStore.GetConversationStateAsync(existingQuote.CustomerNumber);
-                if (!isSupervisor &&
-                    !CanManageContact(advisor, isSupervisor, contactState.AssignedAdvisor) &&
-                    NormalizeAdvisorKey(existingQuote.AdvisorName) != NormalizeAdvisorKey(advisor.Name))
+                if (!CanAccessContactQuotation(advisor, isSupervisor, contactState))
                 {
                     var ownerLabel = string.IsNullOrWhiteSpace(contactState.AssignedAdvisor)
-                        ? (string.IsNullOrWhiteSpace(existingQuote.AdvisorName) ? "Gerencia Comercial" : existingQuote.AdvisorName)
+                        ? "Sin asignar (Gerencia Comercial)"
                         : contactState.AssignedAdvisor;
                     await ReplyAndAuditAsync(
                         $"🚫 Solo lectura: el cliente de la proforma *#{existingQuote.QuoteNumber}* está asignado a *{ownerLabel}*. Solicita asignación a Gerencia Comercial para aprobarla.",
@@ -389,12 +390,10 @@ public sealed class AdvisorCommandService(
             if (existingQuote != null)
             {
                 var contactState = await conversationStore.GetConversationStateAsync(existingQuote.CustomerNumber);
-                if (!isSupervisor &&
-                    !CanManageContact(advisor, isSupervisor, contactState.AssignedAdvisor) &&
-                    NormalizeAdvisorKey(existingQuote.AdvisorName) != NormalizeAdvisorKey(advisor.Name))
+                if (!CanAccessContactQuotation(advisor, isSupervisor, contactState))
                 {
                     var ownerLabel = string.IsNullOrWhiteSpace(contactState.AssignedAdvisor)
-                        ? (string.IsNullOrWhiteSpace(existingQuote.AdvisorName) ? "Gerencia Comercial" : existingQuote.AdvisorName)
+                        ? "Sin asignar (Gerencia Comercial)"
                         : contactState.AssignedAdvisor;
                     await ReplyAndAuditAsync(
                         $"🚫 Solo lectura: el cliente de la proforma *#{existingQuote.QuoteNumber}* está asignado a *{ownerLabel}*. Solicita asignación a Gerencia Comercial.",
@@ -602,16 +601,17 @@ public sealed class AdvisorCommandService(
         return NormalizeAdvisorKey(assignedAdvisor) == NormalizeAdvisorKey(advisor.Name);
     }
 
+    internal static bool CanAccessContactQuotation(AdvisorProfile advisor, bool isSupervisor, ConversationState contactState)
+    {
+        if (isSupervisor) return true;
+        return CanManageContact(advisor, isSupervisor, contactState.AssignedAdvisor);
+    }
+
     private async Task<bool> CanAccessQuotationAsync(AdvisorProfile advisor, bool isSupervisor, QuotationRecord q)
     {
         if (isSupervisor) return true;
-        if (!string.IsNullOrWhiteSpace(q.AdvisorName) &&
-            NormalizeAdvisorKey(q.AdvisorName) == NormalizeAdvisorKey(advisor.Name))
-        {
-            return true;
-        }
         var contactState = await conversationStore.GetConversationStateAsync(q.CustomerNumber);
-        return CanManageContact(advisor, isSupervisor, contactState.AssignedAdvisor);
+        return CanAccessContactQuotation(advisor, isSupervisor, contactState);
     }
 
     private static string FormatIvaShortTag(double ivaRate)
