@@ -91,4 +91,34 @@ public class CommunicationPolicyTests
         Assert.Contains(tag, result);
         Assert.DoesNotContain("validará la disponibilidad exacta", result);
     }
+
+    [Fact(DisplayName = "CU-006-EE-1-COM-5: Saludo inicial usa apertura cordial '¿En qué le podemos ayudar hoy?'")]
+    public void BuildSystemInstruction_FirstContact_UsesWarmGreeting()
+    {
+        var prompt = GeminiAiAgentService.BuildSystemInstruction(
+            esConversacionEnCurso: false,
+            esImagenVisual: false,
+            hasDoc: false,
+            mediaMimeType: null,
+            canaryToken: "CANARY_TEST456");
+
+        Assert.Contains("bienvenido a *Power ElectriMK*. ¿En qué le podemos ayudar hoy?", prompt);
+    }
+
+    [Fact(DisplayName = "CU-006-EE-1-COM-6: Anti-eco ante negacion con urgencia responde breve priorizando requerimiento")]
+    public void ApplyCommunicationGuardrails_PreventsClosingEcho_OnNegationWithUrgency()
+    {
+        var history = new List<ChatRecord>
+        {
+            new("user", "ciudad: Guayaquil"),
+            new("model", "Listo.\n• 2 unidades demo\n\nUn asesor comercial revisará existencias y le enviará el documento con precios por este mismo chat en breve. ¿Desea agregar algún otro material mientras tanto?")
+        };
+
+        var rawOutput =
+            "Entendido, procesamos su solicitud de inmediato. Un asesor comercial revisará su requerimiento y le enviará la proforma formal con precios a su nombre por este medio en el menor tiempo posible.";
+
+        var result = GeminiAiAgentService.ApplyCommunicationGuardrails(rawOutput, "NO, AYUDEME PRONTO", history);
+
+        Assert.Equal("Perfecto, ya priorizamos su requerimiento. En breve el asesor se comunica con usted por este medio.", result);
+    }
 }

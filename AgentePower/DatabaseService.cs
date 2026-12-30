@@ -1617,6 +1617,63 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
     }
 
     /// <summary>
+    /// Rellena de forma no destructiva los datos vacíos del contacto (Company, ClientRuc, ClientCity) sin sobrescribir ediciones previas.
+    /// </summary>
+    public async Task EnrichContactProfileNonDestructiveAsync(
+        string customerNumber,
+        string? company,
+        string? clientRuc,
+        string? clientCity)
+    {
+        static string? CleanValue(string? raw, bool rejectGenericClient = false)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            var v = raw.Trim();
+            if (v.Equals("N/A", StringComparison.OrdinalIgnoreCase) ||
+                v.Equals("POR DEFINIR", StringComparison.OrdinalIgnoreCase) ||
+                v.Equals("-", StringComparison.OrdinalIgnoreCase) ||
+                v.Equals("S/N", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            if (rejectGenericClient &&
+                (v.StartsWith("Cliente ", StringComparison.OrdinalIgnoreCase) ||
+                 v.Equals("Cliente WhatsApp Directo", StringComparison.OrdinalIgnoreCase)))
+            {
+                return null;
+            }
+            return v;
+        }
+
+        var cleanCompany = CleanValue(company, rejectGenericClient: true);
+        var cleanRuc = CleanValue(clientRuc);
+        var cleanCity = CleanValue(clientCity);
+        if (cleanCompany == null && cleanRuc == null && cleanCity == null) return;
+
+        try
+        {
+            await using var connection = await OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                UPDATE Contacts
+                SET Company = CASE WHEN TRIM(COALESCE(Company, '')) = '' AND @Company IS NOT NULL THEN @Company ELSE Company END,
+                    ClientRuc = CASE WHEN TRIM(COALESCE(ClientRuc, '')) = '' AND @Ruc IS NOT NULL THEN @Ruc ELSE ClientRuc END,
+                    ClientCity = CASE WHEN TRIM(COALESCE(ClientCity, '')) = '' AND @City IS NOT NULL THEN @City ELSE ClientCity END
+                WHERE CustomerNumber = @CustomerNumber;
+            """;
+            cmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
+            cmd.Parameters.AddWithValue("@Company", (object?)cleanCompany ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@Ruc", (object?)cleanRuc ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@City", (object?)cleanCity ?? DBNull.Value);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[AVISO CONTACTO] Error enriqueciendo perfil para '{customerNumber}': {ex.Message}");
+        }
+    }
+
+    /// <summary>
     /// Lee el estado actual del control Bot IA vs. Asesor Humano para una conversación.
     /// </summary>
     public async Task<ConversationState> GetConversationStateAsync(string customerNumber)
@@ -3576,6 +3633,43 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
             foreach (var uid in recipients.Distinct())
             {
+                if (string.Equals(type, "pending_quotation", StringComparison.OrdinalIgnoreCase))
+                {
+                    await using var findCmd = connection.CreateCommand();
+                    findCmd.CommandText = """
+                        SELECT Id FROM CrmNotifications
+                        WHERE RecipientUserId = @RecipientUserId
+                          AND Type = @Type
+                          AND CustomerNumber = @CustomerNumber
+                          AND Title = @Title
+                          AND IsRead = 0
+                          AND CreatedAt >= datetime('now', '-30 minutes')
+                        ORDER BY Id DESC
+                        LIMIT 1;
+                    """;
+                    findCmd.Parameters.AddWithValue("@RecipientUserId", uid);
+                    findCmd.Parameters.AddWithValue("@Type", type);
+                    findCmd.Parameters.AddWithValue("@CustomerNumber", customerNumber ?? string.Empty);
+                    findCmd.Parameters.AddWithValue("@Title", safeTitle);
+                    var existingId = await findCmd.ExecuteScalarAsync();
+                    if (existingId != null && existingId != DBNull.Value)
+                    {
+                        await using var updCmd = connection.CreateCommand();
+                        updCmd.CommandText = """
+                            UPDATE CrmNotifications
+                            SET Body = @Body,
+                                PayloadJson = @PayloadJson,
+                                CreatedAt = CURRENT_TIMESTAMP
+                            WHERE Id = @Id;
+                        """;
+                        updCmd.Parameters.AddWithValue("@Id", Convert.ToInt64(existingId));
+                        updCmd.Parameters.AddWithValue("@Body", safeBody);
+                        updCmd.Parameters.AddWithValue("@PayloadJson", safePayload);
+                        await updCmd.ExecuteNonQueryAsync();
+                        continue;
+                    }
+                }
+
                 await using var insCmd = connection.CreateCommand();
                 insCmd.CommandText = """
                     INSERT INTO CrmNotifications (RecipientUserId, Type, CustomerNumber, Title, Body, PayloadJson)

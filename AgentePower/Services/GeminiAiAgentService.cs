@@ -847,9 +847,9 @@ public sealed class GeminiAiAgentService(
             : $"""
             [DIRECTIVA CONVERSACIONAL DE PRIMER CONTACTO]
             - Primer mensaje del cliente (hora local Ecuador: {saludoHorario}): responde de forma profesional, ágil y cordial en trato de **usted**, sin emojis ni coloquialismos.
-            - Ejemplo ante un saludo simple ("hola", "buenos días"): "{saludoHorario}, bienvenido a *Power ElectriMK*. ¿Qué equipo o material eléctrico busca hoy?"
+            - Ante un saludo simple o mensaje inicial genérico ("hola", "buenos días", "Hola, busco asesoría técnica especializada..."): "{saludoHorario}, bienvenido a *Power ElectriMK*. ¿En qué le podemos ayudar hoy?"
             - Si el cliente solo dice "hola" o "buenas", JAMÁS respondas "Todo bien por acá". Solo responde "Muy bien, gracias por consultar." si preguntó "¿cómo están?".
-            - Si en este primer mensaje ya solicita un producto o envía fotografías, saluda breve ("{saludoHorario}.") y atiende la solicitud o identificación general de inmediato.
+            - Si en este primer mensaje ya solicita un producto específico o envía fotografías, saluda breve ("{saludoHorario}.") y atiende la solicitud o identificación general de inmediato.
             """;
 
         var directivaSeguridadVisual = esImagenVisual
@@ -956,6 +956,7 @@ public sealed class GeminiAiAgentService(
                  * Añade EXCLUSIVAMENTE en la última línea (sin mencionarlo en el texto visible):
                    `[[PROFORMA_BORRADOR: ITEMS=ITEM1;ITEM2 | CLIENTE=Nombre o POR DEFINIR | RUC=CedulaORuc o POR DEFINIR | CIUDAD=Ciudad o POR DEFINIR]]`
                - **REEMPLAZO COMPLETO EN `ITEMS=` (ELIMINACIÓN Y CAMBIOS SIN FANTASMAS):** Al actualizar una proforma pendiente abierta en `<contexto_crm>`, `ITEMS=` **REEMPLAZA POR COMPLETO** el detalle guardado en base de datos: todo ítem que omitas de `ITEMS=` será **eliminado**. Incluye **todos** los ítems vigentes que continúan (sin olvidar ninguno) y excluye los que el cliente cambió, sustituyó o descartó. Si el cliente **solo** entrega o corrige datos de titular/RUC/ciudad sin modificar productos, usa `ITEMS=MANTENER`.
+               - **NO RE-EMITIR SIN CAMBIOS:** si ya existe una proforma `PENDIENTE_ASESOR` abierta en `<contexto_crm>` con los mismos ítems y datos y el cliente solo agradece, dice `"no"` o pide rapidez sin modificar productos ni datos, **NO vuelvas a emitir `[[PROFORMA_BORRADOR:...]]`**.
             """;
     }
 
@@ -1006,13 +1007,13 @@ public sealed class GeminiAiAgentService(
                 visibleText = Regex.Replace(visibleText, @"\s+([?.!,;:])", "$1");
             }
 
-            // 3. Anti-eco de cierre repetido tras respuesta corta ("no", "gracias", "ok")
+            // 3. Anti-eco de cierre repetido tras respuesta corta ("no", "gracias", "ok", "no, ayúdeme pronto")
             var lastBotReply = history
                 .LastOrDefault(h => string.Equals(h.Role, "model", StringComparison.OrdinalIgnoreCase))
                 ?.Message ?? string.Empty;
             var isShortClosingAck = Regex.IsMatch(
                 currentUserMessage ?? string.Empty,
-                @"^\s*(?:no|no\s+gracias|nada\s+m[aá]s|gracias|muchas\s+gracias|ok|okay|listo|perfecto|entendido|est[aá]\s+bien)[\s.,!]*$",
+                @"^\s*(?:(?:no|no\s+gracias|nada\s+m[aá]s|solo\s+eso|gracias|muchas\s+gracias|ok|okay|listo|perfecto|entendido|est[aá]\s+bien)(?:[,\s]+(?:por\s+favor\s+)?(?:ay[uú]de(?:me|nos)\s+)?(?:pronto|urgente|r[aá]pido|de\s+inmediato|solo\s+eso))?|ay[uú]de(?:me|nos)\s+(?:pronto|r[aá]pido)|(?:es\s+)?urgente)[\s.,!]*$",
                 RegexOptions.IgnoreCase);
 
             if (isShortClosingAck && !string.IsNullOrWhiteSpace(lastBotReply))
@@ -1034,7 +1035,13 @@ public sealed class GeminiAiAgentService(
 
                 if ((HasAdvisorPromise(lastBotReply) && HasAdvisorPromise(visibleText)) || overlap >= 0.65)
                 {
-                    visibleText = "Perfecto, quedamos atentos. En breve el asesor se comunica con usted por este medio.";
+                    var hasUrgency = Regex.IsMatch(
+                        currentUserMessage ?? string.Empty,
+                        @"\b(pronto|urgente|r[aá]pido|inmediato)\b",
+                        RegexOptions.IgnoreCase);
+                    visibleText = hasUrgency
+                        ? "Perfecto, ya priorizamos su requerimiento. En breve el asesor se comunica con usted por este medio."
+                        : "Perfecto, quedamos atentos. En breve el asesor se comunica con usted por este medio.";
                 }
             }
         }

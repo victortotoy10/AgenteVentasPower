@@ -278,4 +278,61 @@ public class DatabaseServiceTests : IDisposable
         Assert.Equal("Asesor Uno", afterResetState.AssignedAdvisor);
         Assert.Equal(7, afterResetState.AssignedAdvisorId);
     }
+
+    [Fact(DisplayName = "CU-006-EE-1-PP-5: EnrichContactProfileNonDestructiveAsync rellena solo vacios y preserva ediciones")]
+    public async Task EnrichContactProfileNonDestructiveAsync_FillsOnlyEmptyFields_AndPreservesManualEdits()
+    {
+        const string phone = "593999000701";
+        await _db.UpsertContactOnIncomingMessageAsync(phone, "Cliente Demo", "Hola", true);
+
+        // Rellena RUC y Ciudad vacíos, ignora placeholder en Company
+        await _db.EnrichContactProfileNonDestructiveAsync(phone, "POR DEFINIR", "0990001112001", "Guayaquil");
+        var state1 = await _db.GetConversationStateAsync(phone);
+        Assert.Equal("0990001112001", state1.ClientRuc);
+        Assert.Equal("Guayaquil", state1.ClientCity);
+
+        // Intenta sobrescribir RUC/Ciudad ya existentes y rellenar Company vacío
+        await _db.EnrichContactProfileNonDestructiveAsync(phone, "Empresa Demo S.A.", "1790002223001", "Quito");
+        var state2 = await _db.GetConversationStateAsync(phone);
+        Assert.Equal("0990001112001", state2.ClientRuc);
+        Assert.Equal("Guayaquil", state2.ClientCity);
+
+        await using var conn = new Microsoft.Data.Sqlite.SqliteConnection(_db.ConnectionString);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT Company FROM Contacts WHERE CustomerNumber = @Num;";
+        cmd.Parameters.AddWithValue("@Num", phone);
+        Assert.Equal("Empresa Demo S.A.", (string?)await cmd.ExecuteScalarAsync());
+    }
+
+    [Fact(DisplayName = "CU-006-EE-1-PP-6: CreateInAppNotificationAsync deduplica notificaciones no leidas de proforma pendiente")]
+    public async Task CreateInAppNotificationAsync_DeduplicatesUnreadPendingQuotation()
+    {
+        const string phone = "593999000702";
+        await _db.CreateInAppNotificationAsync(
+            recipientUserId: 99,
+            recipientRole: null,
+            type: "pending_quotation",
+            customerNumber: phone,
+            title: "Proforma pendiente #202612000999",
+            body: "Versión inicial");
+
+        await _db.CreateInAppNotificationAsync(
+            recipientUserId: 99,
+            recipientRole: null,
+            type: "pending_quotation",
+            customerNumber: phone,
+            title: "Proforma pendiente #202612000999",
+            body: "Versión actualizada");
+
+        await using var conn = new Microsoft.Data.Sqlite.SqliteConnection(_db.ConnectionString);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*), MAX(Body) FROM CrmNotifications WHERE RecipientUserId = 99 AND CustomerNumber = @Num AND Type = 'pending_quotation';";
+        cmd.Parameters.AddWithValue("@Num", phone);
+        await using var reader = await cmd.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal(1L, reader.GetInt64(0));
+        Assert.Equal("Versión actualizada", reader.GetString(1));
+    }
 }

@@ -157,6 +157,26 @@ public sealed class QuotationApprovalService(
             if (recentOpenDraft != null)
             {
                 var draftIvaRate = Math.Clamp(Convert.ToDecimal(recentOpenDraft.IvaRate), 0m, 100m);
+                var updatedItemsJson = SerializeItemsJson(parsedItems);
+
+                var nameChanged = !string.Equals((recentOpenDraft.CustomerName ?? "").Trim(), effectiveName.Trim(), StringComparison.Ordinal);
+                var rucChanged = !string.Equals((recentOpenDraft.ClientRuc ?? "").Trim(), effectiveRuc.Trim(), StringComparison.OrdinalIgnoreCase);
+                var cityChanged = !string.Equals((recentOpenDraft.ClientCity ?? "").Trim(), effectiveCity.Trim(), StringComparison.OrdinalIgnoreCase);
+                var itemsChanged = !string.Equals((recentOpenDraft.ItemsJson ?? "").Trim(), updatedItemsJson.Trim(), StringComparison.Ordinal);
+
+                // Sincronizar datos reales hacia Contacts aunque no hayan cambiado otros campos del borrador
+                await conversationStore.EnrichContactProfileNonDestructiveAsync(
+                    state.CustomerNumber,
+                    hasExplicitName ? effectiveName : null,
+                    hasExplicitRuc ? effectiveRuc : null,
+                    hasExplicitCity ? effectiveCity : null);
+
+                if (!nameChanged && !rucChanged && !cityChanged && !itemsChanged)
+                {
+                    Console.WriteLine($"[PROFORMA PENDIENTE SIN CAMBIOS] #{recentOpenDraft.QuoteNumber} para {state.CustomerNumber} (se omite re-notificación).");
+                    return recentOpenDraft.QuoteNumber;
+                }
+
                 var updatedReq = new ProformaRequest(
                     CustomerNumber: state.CustomerNumber,
                     CustomerName: effectiveName,
@@ -178,7 +198,6 @@ public sealed class QuotationApprovalService(
                     SessionId: string.IsNullOrWhiteSpace(recentOpenDraft.SessionId) ? state.ActiveSessionId : recentOpenDraft.SessionId
                 );
                 var updatedTotals = proformaService.CalculateTotals(parsedItems, 0.0, 0.0, includeIva: draftIvaRate > 0m, ivaRate: draftIvaRate);
-                var updatedItemsJson = SerializeItemsJson(parsedItems);
 
                 var updatedOk = await quotationStore.UpdatePendingDraftAsync(
                     recentOpenDraft.Id,
@@ -198,15 +217,18 @@ public sealed class QuotationApprovalService(
                     var (pdfBytes, _, fileName) = proformaService.GeneratePdf(updatedReq, recentOpenDraft.QuoteNumber, updatedTotals);
                     await quotationStore.RecalculateOpenDealValueAsync(state.CustomerNumber);
                     var upStage = await ResolveActivePipelineStageAsync(state.CustomerNumber, "quote_requested");
+                    var recentlyNotified = state.LastNotifiedAt.HasValue &&
+                                           (DateTime.UtcNow - state.LastNotifiedAt.Value).TotalSeconds < 120;
+                    var sendWhatsAppAlert = itemsChanged || !recentlyNotified;
                     await conversationStore.SetConversationStateAsync(
                         state.CustomerNumber,
                         priority: "high",
                         stage: upStage,
                         handoffReason: $"Proforma pendiente #{recentOpenDraft.QuoteNumber} actualizada desde conversación",
-                        markNotified: true);
+                        markNotified: sendWhatsAppAlert);
 
-                    await NotifyAdvisorDraftAsync(state, recentOpenDraft.QuoteNumber, effectiveName, effectiveRuc, effectiveCity, parsedItems, updatedTotals, pdfBytes, fileName, hasUnpricedItems, unpricedCount, isUpdate: true);
-                    Console.WriteLine($"[PROFORMA PENDIENTE ACTUALIZADA] #{recentOpenDraft.QuoteNumber} para {state.CustomerNumber} ({effectiveName}) (items={parsedItems.Count}: {itemsLogSummary}).");
+                    await NotifyAdvisorDraftAsync(state, recentOpenDraft.QuoteNumber, effectiveName, effectiveRuc, effectiveCity, parsedItems, updatedTotals, pdfBytes, fileName, hasUnpricedItems, unpricedCount, isUpdate: true, sendWhatsAppAlert: sendWhatsAppAlert);
+                    Console.WriteLine($"[PROFORMA PENDIENTE ACTUALIZADA] #{recentOpenDraft.QuoteNumber} para {state.CustomerNumber} ({effectiveName}) (items={parsedItems.Count}: {itemsLogSummary}, waAlert={sendWhatsAppAlert}).");
                     return recentOpenDraft.QuoteNumber;
                 }
             }
@@ -229,6 +251,11 @@ public sealed class QuotationApprovalService(
             );
 
             var result = await CreateAndRenderAsync(req);
+            await conversationStore.EnrichContactProfileNonDestructiveAsync(
+                state.CustomerNumber,
+                hasExplicitName ? effectiveName : null,
+                hasExplicitRuc ? effectiveRuc : null,
+                hasExplicitCity ? effectiveCity : null);
             await quotationStore.RecalculateOpenDealValueAsync(state.CustomerNumber);
             var targetStage = await ResolveActivePipelineStageAsync(state.CustomerNumber, "quote_requested");
             await conversationStore.SetConversationStateAsync(
@@ -240,7 +267,7 @@ public sealed class QuotationApprovalService(
                     : $"Proforma pendiente #{result.QuoteNumber} por aprobar",
                 markNotified: true);
 
-            await NotifyAdvisorDraftAsync(state, result.QuoteNumber, effectiveName, effectiveRuc, effectiveCity, parsedItems, result.Totals, result.PdfBytes, result.FileName, hasUnpricedItems, unpricedCount, isUpdate: false);
+            await NotifyAdvisorDraftAsync(state, result.QuoteNumber, effectiveName, effectiveRuc, effectiveCity, parsedItems, result.Totals, result.PdfBytes, result.FileName, hasUnpricedItems, unpricedCount, isUpdate: false, sendWhatsAppAlert: true);
 
             Console.WriteLine($"[PROFORMA PENDIENTE] #{result.QuoteNumber} creada para {state.CustomerNumber} ({effectiveName}) (items={parsedItems.Count}, unpriced={unpricedCount}: {itemsLogSummary}).");
             return result.QuoteNumber;
@@ -264,7 +291,8 @@ public sealed class QuotationApprovalService(
         string fileName,
         bool hasUnpricedItems,
         int unpricedCount,
-        bool isUpdate)
+        bool isUpdate,
+        bool sendWhatsAppAlert = true)
     {
         var shortItems = string.Join(", ", parsedItems.Take(3).Select(i => $"{i.Name} x {i.Quantity:0.##}"));
         var headerTag = isUpdate ? "Actualizada" : "Nueva";
@@ -285,6 +313,8 @@ public sealed class QuotationApprovalService(
             customerNumber: state.CustomerNumber,
             title: $"Proforma pendiente #{quoteNumber}",
             body: $"{clientName} — {tplSummary}");
+
+        if (!sendWhatsAppAlert) return;
 
         var recipients = await advisorStore.ResolveAlertRecipientsAsync(state.AssignedAdvisor);
         if (recipients.Count == 0) return;

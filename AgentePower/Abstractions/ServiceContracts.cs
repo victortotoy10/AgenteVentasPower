@@ -21,6 +21,7 @@ public interface IConversationStore
     Task<bool> TryMarkMessageProcessedAsync(string messageId, string customerNumber);
     Task UpsertContactOnIncomingMessageAsync(string customerNumber, string? profileName, string messagePreview, bool incrementUnread = true);
     Task UpdateContactLastMessageAsync(string customerNumber, string messagePreview, bool resetUnread = false);
+    Task EnrichContactProfileNonDestructiveAsync(string customerNumber, string? company, string? clientRuc, string? clientCity);
     Task UpdateContactDealValueAsync(string customerNumber, double totalAmount);
     Task UpdateContactOutcomeAsync(string customerNumber, string stage, double? dealValue = null, string? lostReason = null);
     Task AdvanceStageIfEarlierAsync(string customerNumber, string targetStage);
