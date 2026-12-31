@@ -33,7 +33,8 @@ public record QuotationRecord(
     string Origin = "asesor",
     double IvaRate = 15.0,
     string UpdatedAt = "",
-    string SessionId = ""
+    string SessionId = "",
+    string? SaleOutcome = null
 );
 
 public record QuotationStatusHistoryRecord(
@@ -75,7 +76,8 @@ public record ConversationState(
     string ActiveSessionId = "",
     DateTime? ContextResetAt = null,
     long ContextResetAfterMessageId = 0,
-    int? AssignedAdvisorId = null
+    int? AssignedAdvisorId = null,
+    DateTime? LastAgentMessageAt = null
 );
 
 public record PendingLeadInfo(
@@ -485,7 +487,11 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
             "ALTER TABLE Quotations ADD COLUMN ParentQuoteId INTEGER;",
             "ALTER TABLE Quotations ADD COLUMN Version INTEGER DEFAULT 1;",
             "ALTER TABLE Quotations ADD COLUMN Origin TEXT DEFAULT 'asesor';",
-            "ALTER TABLE Quotations ADD COLUMN SessionId TEXT DEFAULT '';"
+            "ALTER TABLE Quotations ADD COLUMN SessionId TEXT DEFAULT '';",
+            "ALTER TABLE Quotations ADD COLUMN SaleOutcome TEXT;",
+            "ALTER TABLE Quotations ADD COLUMN SaleClosedAt DATETIME;",
+            "ALTER TABLE Quotations ADD COLUMN SaleLostReason TEXT;",
+            "ALTER TABLE Quotations ADD COLUMN SaleClosedBy TEXT;"
         })
         {
             try
@@ -1701,7 +1707,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     COALESCE(s.ActiveSessionId, ''),
                     s.ContextResetAt,
                     COALESCE(s.ContextResetAfterMessageId, 0),
-                    c.AssignedAdvisorId
+                    c.AssignedAdvisorId,
+                    (SELECT MAX(ch.CreatedAt) FROM ChatHistory ch WHERE ch.CustomerNumber = base.Num AND ch.Role = 'agent')
                 FROM (SELECT @CustomerNumber AS Num) base
                 LEFT JOIN Contacts c ON c.CustomerNumber = base.Num
                 LEFT JOIN ConversationSettings s ON s.CustomerNumber = base.Num
@@ -1745,7 +1752,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                     ActiveSessionId: reader.IsDBNull(14) ? "" : reader.GetString(14),
                     ContextResetAt: contextResetAt,
                     ContextResetAfterMessageId: reader.IsDBNull(16) ? 0 : reader.GetInt64(16),
-                    AssignedAdvisorId: reader.IsDBNull(17) ? null : reader.GetInt32(17)
+                    AssignedAdvisorId: reader.IsDBNull(17) ? null : reader.GetInt32(17),
+                    LastAgentMessageAt: ParseUtc(reader, 18)
                 );
             }
         }
@@ -1790,7 +1798,10 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                         ELSE COALESCE(@HandoffReason, HandoffReason)
                     END,
                     LastNotifiedAt = CASE WHEN @MarkNotified = 1 THEN CURRENT_TIMESTAMP ELSE LastNotifiedAt END,
-                    UpdatedAt = CURRENT_TIMESTAMP
+                    UpdatedAt = CASE
+                        WHEN @BotActive IS NOT NULL THEN CURRENT_TIMESTAMP
+                        ELSE UpdatedAt
+                    END
                 WHERE CustomerNumber = @CustomerNumber;
 
                 UPDATE Contacts
@@ -2429,7 +2440,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         Origin: reader.IsDBNull(21) ? "asesor" : reader.GetString(21),
         IvaRate: reader.IsDBNull(22) ? 15.0 : reader.GetDouble(22),
         UpdatedAt: reader.IsDBNull(23) ? "" : reader.GetString(23),
-        SessionId: reader.IsDBNull(24) ? "" : reader.GetString(24)
+        SessionId: reader.IsDBNull(24) ? "" : reader.GetString(24),
+        SaleOutcome: reader.IsDBNull(25) ? null : reader.GetString(25)
     );
 
     private const string QuotationSelectColumns = """
@@ -2457,7 +2469,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
         COALESCE(Origin, 'asesor'),
         COALESCE(IvaRate, 15.0),
         COALESCE(UpdatedAt, CreatedAt, ''),
-        COALESCE(SessionId, '')
+        COALESCE(SessionId, ''),
+        NULLIF(TRIM(COALESCE(SaleOutcome, '')), '')
     """;
 
     /// <summary>
@@ -3242,6 +3255,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                         SELECT Id, CustomerNumber
                         FROM Quotations
                         WHERE Status = 'aprobado'
+                          AND (SaleOutcome IS NULL OR TRIM(SaleOutcome) = '')
                           AND ValidUntil IS NOT NULL
                           AND TRIM(ValidUntil) != ''
                           AND (CASE WHEN length(trim(ValidUntil)) = 10 THEN trim(ValidUntil) ELSE date(ValidUntil, '-5 hours') END) < date('now', '-5 hours');
@@ -3265,7 +3279,8 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                             ClosedAt = CURRENT_TIMESTAMP,
                             UpdatedAt = CURRENT_TIMESTAMP
                         WHERE Id = @Id
-                          AND Status = 'aprobado';
+                          AND Status = 'aprobado'
+                          AND (SaleOutcome IS NULL OR TRIM(SaleOutcome) = '');
                     """;
                     updCmd.Parameters.AddWithValue("@Id", quoteId);
                     var rowAffected = await updCmd.ExecuteNonQueryAsync();
@@ -3293,6 +3308,17 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 foreach (var num in expiredRows.Select(r => r.CustomerNumber).Where(n => !string.IsNullOrWhiteSpace(n)).Distinct())
                 {
                     await RecalculateOpenDealValueAsync(num);
+                    var remaining = await GetRecentQuotationsForCustomerAsync(num, limit: 8);
+                    var hasActiveOpenQuote = remaining.Any(q =>
+                        string.Equals(q.Status, "pendiente", StringComparison.OrdinalIgnoreCase) ||
+                        (string.Equals(q.Status, "aprobado", StringComparison.OrdinalIgnoreCase) &&
+                         string.IsNullOrWhiteSpace(q.SaleOutcome)));
+                    if (!hasActiveOpenQuote)
+                    {
+                        await UpdateContactOutcomeAsync(num, "lead", dealValue: 0, lostReason: null);
+                        await SetConversationStateAsync(num, priority: "normal", stage: "lead");
+                        await StartNewSessionAsync(num, reason: "quote_expired");
+                    }
                 }
             }
             return affected;
@@ -3318,6 +3344,7 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
                 FROM Quotations
                 WHERE CustomerNumber = @Num
                   AND Status = 'aprobado'
+                  AND (SaleOutcome IS NULL OR TRIM(SaleOutcome) = '')
                   AND (ValidUntil IS NULL OR TRIM(ValidUntil) = '' OR (CASE WHEN length(trim(ValidUntil)) = 10 THEN trim(ValidUntil) ELSE date(ValidUntil, '-5 hours') END) >= date('now', '-5 hours'));
             """;
             sumCmd.Parameters.AddWithValue("@Num", customerNumber);

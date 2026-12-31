@@ -560,8 +560,17 @@ public sealed class QuotationApprovalService(
         if (!string.IsNullOrWhiteSpace(storeRes.CustomerNumber))
         {
             await quotationStore.RecalculateOpenDealValueAsync(storeRes.CustomerNumber);
-            var targetStage = await ResolveActivePipelineStageAsync(storeRes.CustomerNumber, "quote_requested");
-            await conversationStore.SetConversationStateAsync(storeRes.CustomerNumber, botActive: false, priority: "high", stage: targetStage);
+            var targetStage = await ResolveActivePipelineStageAsync(storeRes.CustomerNumber, "lead");
+            if (string.Equals(targetStage, "lead", StringComparison.OrdinalIgnoreCase))
+            {
+                await conversationStore.UpdateContactOutcomeAsync(storeRes.CustomerNumber, "lead", dealValue: 0, lostReason: null);
+                await conversationStore.SetConversationStateAsync(storeRes.CustomerNumber, priority: "normal", stage: "lead");
+                await conversationStore.StartNewSessionAsync(storeRes.CustomerNumber, reason: "quote_cancelled");
+            }
+            else
+            {
+                await conversationStore.SetConversationStateAsync(storeRes.CustomerNumber, priority: "high", stage: targetStage);
+            }
         }
 
         var reasonTxt = string.IsNullOrWhiteSpace(cleanNote) ? $" ({normalizedReasonCode})" : $" ({normalizedReasonCode}: _{cleanNote}_)";
@@ -578,9 +587,17 @@ public sealed class QuotationApprovalService(
     private async Task<string> ResolveActivePipelineStageAsync(string customerNumber, string fallbackStage)
     {
         var recent = await quotationStore.GetRecentQuotationsForCustomerAsync(customerNumber, limit: 8);
-        return recent.Any(q => string.Equals(q.Status, "aprobado", StringComparison.OrdinalIgnoreCase))
-            ? "negotiation"
-            : fallbackStage;
+        if (recent.Any(q =>
+                string.Equals(q.Status, "aprobado", StringComparison.OrdinalIgnoreCase) &&
+                string.IsNullOrWhiteSpace(q.SaleOutcome)))
+        {
+            return "negotiation";
+        }
+        if (recent.Any(q => string.Equals(q.Status, "pendiente", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "quote_requested";
+        }
+        return fallbackStage;
     }
 
     public async Task<ProformaResult> CreateAndRenderAsync(ProformaRequest req)

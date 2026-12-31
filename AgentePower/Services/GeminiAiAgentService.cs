@@ -628,6 +628,7 @@ public sealed class GeminiAiAgentService(
 
             bool IsQuoteInCurrentSession(QuotationRecord q)
             {
+                if (!string.IsNullOrWhiteSpace(q.SaleOutcome)) return false;
                 var isPending = string.Equals(q.Status, "pendiente", StringComparison.OrdinalIgnoreCase);
                 var isApproved = string.Equals(q.Status, "aprobado", StringComparison.OrdinalIgnoreCase);
                 if (isIntentionalContinuation && (isPending || isApproved)) return true;
@@ -651,6 +652,9 @@ public sealed class GeminiAiAgentService(
 
             string FormatStatusLabel(QuotationRecord q)
             {
+                var outcome = q.SaleOutcome?.Trim().ToLowerInvariant();
+                if (outcome == "won") return "GANADA (cerrada)";
+                if (outcome == "lost") return "PERDIDA (cerrada)";
                 latestHistoryMap ??= [];
                 latestHistoryMap.TryGetValue(q.Id, out var latestHist);
                 return q.Status.ToLowerInvariant() switch

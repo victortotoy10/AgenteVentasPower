@@ -45,10 +45,10 @@ public sealed class WebhookMessageProcessor(
             options.HumanModeAutoResumeHours > 0 &&
             !securityService.IsCustomerBlocked(numeroCliente))
         {
-            DateTime? lastActivityUtc = (state.LastMessageAt, state.SettingsUpdatedAt) switch
+            DateTime? lastActivityUtc = (state.LastAgentMessageAt, state.SettingsUpdatedAt) switch
             {
-                (DateTime m, DateTime s) => m > s ? m : s,
-                (DateTime m, null) => m,
+                (DateTime a, DateTime s) => a > s ? a : s,
+                (DateTime a, null) => a,
                 (null, DateTime s) => s,
                 _ => null
             };
