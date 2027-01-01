@@ -213,7 +213,7 @@ public static class CustomerDataValidator
         var seenEmails = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // 1. Correos mal formados
-        foreach (var rawToken in message.Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        foreach (var rawToken in message.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
         {
             if (!rawToken.Contains('@')) continue;
             var cleaned = rawToken.Trim('"', '\'', '<', '>', '(', ')', '[', ']', ',', ';', ':', '!', '?', '.');
