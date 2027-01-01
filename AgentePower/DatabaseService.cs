@@ -1653,23 +1653,42 @@ public class DatabaseService : ICatalogStore, IConversationStore, IQuotationStor
 
         var cleanCompany = CleanValue(company, rejectGenericClient: true);
         var cleanRuc = CleanValue(clientRuc);
+        if (cleanRuc != null)
+        {
+            var idCheck = Services.CustomerDataValidator.ValidateEcuadorId(cleanRuc);
+            cleanRuc = idCheck.IsValid ? idCheck.NormalizedValue : null;
+        }
         var cleanCity = CleanValue(clientCity);
         if (cleanCompany == null && cleanRuc == null && cleanCity == null) return;
 
         try
         {
             await using var connection = await OpenConnectionAsync();
+
+            var allowOverwriteRuc = false;
+            if (cleanRuc != null)
+            {
+                await using var checkCmd = connection.CreateCommand();
+                checkCmd.CommandText = "SELECT COALESCE(ClientRuc, '') FROM Contacts WHERE CustomerNumber = @CustomerNumber LIMIT 1;";
+                checkCmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
+                var existingRuc = (await checkCmd.ExecuteScalarAsync())?.ToString() ?? string.Empty;
+                allowOverwriteRuc =
+                    string.IsNullOrWhiteSpace(existingRuc) ||
+                    !Services.CustomerDataValidator.ValidateEcuadorId(existingRuc).IsValid;
+            }
+
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
                 UPDATE Contacts
                 SET Company = CASE WHEN TRIM(COALESCE(Company, '')) = '' AND @Company IS NOT NULL THEN @Company ELSE Company END,
-                    ClientRuc = CASE WHEN TRIM(COALESCE(ClientRuc, '')) = '' AND @Ruc IS NOT NULL THEN @Ruc ELSE ClientRuc END,
+                    ClientRuc = CASE WHEN @AllowOverwriteRuc = 1 AND @Ruc IS NOT NULL THEN @Ruc ELSE ClientRuc END,
                     ClientCity = CASE WHEN TRIM(COALESCE(ClientCity, '')) = '' AND @City IS NOT NULL THEN @City ELSE ClientCity END
                 WHERE CustomerNumber = @CustomerNumber;
             """;
             cmd.Parameters.AddWithValue("@CustomerNumber", customerNumber);
             cmd.Parameters.AddWithValue("@Company", (object?)cleanCompany ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@Ruc", (object?)cleanRuc ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@AllowOverwriteRuc", allowOverwriteRuc ? 1 : 0);
             cmd.Parameters.AddWithValue("@City", (object?)cleanCity ?? DBNull.Value);
             await cmd.ExecuteNonQueryAsync();
         }

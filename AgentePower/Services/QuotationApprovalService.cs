@@ -138,7 +138,9 @@ public sealed class QuotationApprovalService(
                     : parsedName);
             var effectiveRuc = hasExplicitRuc
                 ? parsedRuc
-                : (recentOpenDraft != null && !IsPlaceholderValue(recentOpenDraft.ClientRuc)
+                : (recentOpenDraft != null &&
+                   !IsPlaceholderValue(recentOpenDraft.ClientRuc) &&
+                   CustomerDataValidator.ValidateEcuadorId(recentOpenDraft.ClientRuc).IsValid
                     ? recentOpenDraft.ClientRuc
                     : "N/A");
             var effectiveCity = hasExplicitCity
@@ -945,8 +947,18 @@ public sealed class QuotationApprovalService(
                 {
                     if (!IsPlaceholderValue(val))
                     {
-                        clientRuc = val;
-                        hasExplicitRuc = true;
+                        var idCheck = CustomerDataValidator.ValidateEcuadorId(val);
+                        if (idCheck.IsValid && !string.IsNullOrWhiteSpace(idCheck.NormalizedValue))
+                        {
+                            clientRuc = idCheck.NormalizedValue;
+                            hasExplicitRuc = true;
+                        }
+                        else
+                        {
+                            Console.WriteLine($"[VALIDACION RUC] Identificación inválida descartada en borrador ('{val}'): {idCheck.ErrorReason}");
+                            clientRuc = "N/A";
+                            hasExplicitRuc = false;
+                        }
                     }
                     continue;
                 }

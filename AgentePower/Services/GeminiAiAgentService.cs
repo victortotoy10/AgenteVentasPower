@@ -783,6 +783,38 @@ public sealed class GeminiAiAgentService(
             sb.AppendLine();
         }
 
+        var lastModelMsg = historial.LastOrDefault(h =>
+            string.Equals(h.Role, "model", StringComparison.OrdinalIgnoreCase))?.Message ?? string.Empty;
+        var aiAskedForId = Regex.IsMatch(
+            lastModelMsg,
+            @"\b(?:c[eé]dula|ruc|identificaci[oó]n)\b",
+            RegexOptions.IgnoreCase);
+        var validationFindings = CustomerDataValidator.InspectCustomerMessage(sanitizedMessage, aiAskedForId);
+        if (validationFindings.HasIssues)
+        {
+            var alreadyWarnedInvalidData = historial.Any(h =>
+                string.Equals(h.Role, "model", StringComparison.OrdinalIgnoreCase) &&
+                Regex.IsMatch(
+                    h.Message,
+                    @"\b(?:verific\w*|d[ií]gitos?|d[ií]gito verificador|correo inv[aá]lido|formato)\b",
+                    RegexOptions.IgnoreCase));
+
+            sb.AppendLine("<validacion_datos_cliente>");
+            foreach (var note in validationFindings.InvalidIdNotes)
+            {
+                sb.AppendLine($"- Identificación: {SecurityService.EscapeXmlDelimiters(note)}");
+            }
+            foreach (var note in validationFindings.InvalidEmailNotes)
+            {
+                sb.AppendLine($"- Correo: {SecurityService.EscapeXmlDelimiters(note)}");
+            }
+            sb.AppendLine(alreadyWarnedInvalidData
+                ? "ACCIÓN (ANTI-BUCLE): Ya se pidió verificación previamente en esta conversación. NO vuelvas a insistir por este dato; emite [[PROFORMA_BORRADOR:... | RUC=POR DEFINIR | ...]] y avanza al cierre para que el asesor humano lo confirme directamente."
+                : "ACCIÓN: Informa brevemente y con cortesía al cliente el error detectado y pídele que confirme el dato correcto para emitir la proforma formal. NO inventes ni corrijas dígitos por tu cuenta. NO emitas [[PROFORMA_BORRADOR:...]] con el dato inválido.");
+            sb.AppendLine("</validacion_datos_cliente>");
+            sb.AppendLine();
+        }
+
         sb.AppendLine("<user_message>");
         sb.AppendLine(sanitizedMessage);
         sb.AppendLine("</user_message>");
@@ -909,6 +941,7 @@ public sealed class GeminiAiAgentService(
                  * **PROHIBIDO** recitar códigos de catálogo largos, curvas o kA en el chat salvo que el cliente lo pida expresamente.
                - **CERO EMOJIS Y CERO COLOQUIALISMOS**: PROHIBIDO incluir emojis o expresiones informales (`"todo bien por acá"`, `"¿me ayudas con...?"`, `"¡me avisas!"`).
                - **PRECISIÓN DOCUMENTAL ECUADOR (CÉDULA VS RUC)**: **10 dígitos** = **cédula**; **13 dígitos** (terminado en `001`) = **RUC**. NUNCA llames "RUC" a una cédula ni viceversa.
+               - **VALIDACIÓN DETERMINISTA (`<validacion_datos_cliente>`):** si el contexto incluye `<validacion_datos_cliente>`, respeta su acción exactamente; nunca adivines ni corrijas dígitos de una cédula/RUC ni guardes un número inválido.
             5. LECTURA DE ESTADO ANTES DE PREGUNTAR (ANTIAMNESIA) Y PRECISIÓN TÉCNICA:
                - Antes de redactar, verifica `<historial_reciente>` y `<contexto_crm>`:
                  * Si el cliente **ya indicó una cantidad** (ej. `1 breaker`, `1 panel solar`, `10 metros`), **JAMÁS vuelvas a pedirla**; confírmala directamente (ej. *"Anotado 1 panel solar Sylvania de 580 W."*).
